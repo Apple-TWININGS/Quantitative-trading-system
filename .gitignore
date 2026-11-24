@@ -29,3 +29,8 @@ desktop.ini
 # Logs
 *.log
 logs/
+
+# 量化数据库（本地数据）
+quant.db*
+quant.db-wal
+quant.db-shm

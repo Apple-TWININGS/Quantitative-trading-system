@@ -19,6 +19,8 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { extractPptxText, extractDocxText, extractXlsxText } from "./pptx.mjs";
 import qrcode from "./vendor/qrcode.cjs";
+import { openDb } from "./quant/db.mjs";
+import { createQuantApi, initQuant } from "./quant/api.mjs";
 
 let SOURCE_FILE = "";
 try {
@@ -98,9 +100,27 @@ const STATIC_FILES = new Map([
   ["/markdown.js", "markdown.js"],
   ["/markdown-worker.js", "markdown-worker.js"],
   ["/deepseek-icon.png", "deepseek-icon.png"],
+  ["/quant.css", "quant.css"],
+  ["/quant.js", "quant.js"],
+  ["/charts.js", "charts.js"],
 ]);
 
 const agentRuns = new Map();
+
+/* ============================================================
+   量化模块（/api/quant/*）
+   与聊天功能解耦：数据库打不开时聊天照常可用，只是量化接口返回 503。
+   ============================================================ */
+let QUANT_DB = null;
+let QUANT_API = null;
+let QUANT_DB_ERROR = "";
+try {
+  QUANT_DB = openDb(DATA_ROOT);
+  QUANT_API = createQuantApi({ db: QUANT_DB, dataRoot: DATA_ROOT });
+} catch (err) {
+  QUANT_DB_ERROR = err.message || String(err);
+  console.error("[quant] 量化数据库初始化失败：", QUANT_DB_ERROR);
+}
 
 /* ============================================================
    Small utilities
@@ -2382,6 +2402,11 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    if (url.pathname.startsWith("/api/quant/")) {
+      if (!QUANT_API) return sendJson(res, 503, { error: "量化模块不可用：" + QUANT_DB_ERROR });
+      return await QUANT_API(req, res, url);
+    }
+
     if (req.method === "GET" && url.pathname === "/api/auth/status") {
       return sendJson(res, 200, Object.assign({ ok: true, version: VERSION }, accessStatus(req)));
     }
@@ -2814,6 +2839,9 @@ server.listen(PORT, HOST, () => {
     log("警告：服务已绑定局域网地址，请确认只在可信网络使用。");
   }
   openBrowser(url);
+  if (QUANT_DB) {
+    initQuant({ db: QUANT_DB, log }).catch((err) => console.error("[quant] 初始化失败：", err.message));
+  }
 });
 
 process.on("SIGINT", () => {
