@@ -1,0 +1,1157 @@
+/* ============================================================
+   鲸鱼量化 · 工作台前端（原生 JS，无框架）
+   与聊天界面并存：body.quant-mode 时隐藏聊天主区，显示本模块。
+   ============================================================ */
+(function () {
+  "use strict";
+
+  var $ = function (sel, root) { return (root || document).querySelector(sel); };
+  var $$ = function (sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); };
+
+  function esc(v) {
+    return String(v === null || v === undefined ? "" : v)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+
+  function pct(v, digits) {
+    if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+    var n = Number(v) * 100;
+    return (n >= 0 ? "+" : "") + n.toFixed(digits === undefined ? 2 : digits) + "%";
+  }
+
+  function money(v) {
+    var n = Number(v);
+    if (!Number.isFinite(n)) return "—";
+    if (Math.abs(n) >= 1e8) return (n / 1e8).toFixed(2) + "亿";
+    if (Math.abs(n) >= 1e4) return (n / 1e4).toFixed(2) + "万";
+    return n.toFixed(2);
+  }
+
+  function num(v, digits) {
+    var n = Number(v);
+    if (!Number.isFinite(n)) return "—";
+    return n.toFixed(digits === undefined ? 2 : digits);
+  }
+
+  function signedClass(v) {
+    var n = Number(v);
+    if (!Number.isFinite(n) || n === 0) return "";
+    return n > 0 ? "q-up" : "q-down";
+  }
+
+  var clockTimer = null;
+  var pollTimer = null;
+
+  /* ---------------- API ---------------- */
+
+  async function api(path, options) {
+    var res = await fetch("/api/quant" + path, Object.assign({
+      headers: { "Content-Type": "application/json" },
+    }, options || {}));
+    var text = await res.text();
+    var data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+    if (!res.ok) {
+      var msg = (data && data.error) || ("请求失败：" + res.status);
+      throw new Error(msg);
+    }
+    return data;
+  }
+
+  /* ---------------- 状态 ---------------- */
+
+  var state = {
+    mounted: false,
+    view: "market",
+    status: null,
+    ready: false,
+    watchlist: { name: "核心池", lists: [], members: [] },
+    quotes: [],
+    selected: null,
+    kline: null,
+    klinePeriod: "1d",
+    movers: [],
+    strategies: [],
+    saved: [],
+    strategyKind: "ma_cross",
+    strategyParams: {},
+    backtest: null,
+    backtests: [],
+    accounts: [],
+    account: null,
+    accountTab: "positions",
+    busy: false,
+    charts: [],
+    job: null,
+    initError: "",
+    addQuery: "",
+  };
+
+  function setBusy(v) { state.busy = !!v; }
+
+  function toast(message, kind) {
+    var host = $("#qToast");
+    if (!host) return;
+    var node = document.createElement("div");
+    node.className = "q-toast" + (kind ? " q-toast-" + kind : "");
+    node.textContent = message;
+    host.appendChild(node);
+    setTimeout(function () {
+      node.classList.add("q-toast-out");
+      setTimeout(function () { node.remove(); }, 260);
+    }, 2600);
+  }
+
+  function destroyCharts() {
+    state.charts.forEach(function (c) { try { c.destroy(); } catch (e) { /* ignore */ } });
+    state.charts = [];
+  }
+
+  /* ---------------- 挂载 ---------------- */
+
+  function shellHtml() {
+    return '<div class="q-shell">' +
+      '<aside class="q-rail">' +
+        '<div class="q-brand">' +
+          '<span class="q-logo"><svg><use href="#i-whale"/></svg></span>' +
+          '<span class="q-brand-copy"><strong>鲸鱼量化</strong><small>WHALE QUANT</small></span>' +
+        '</div>' +
+        '<nav class="q-nav">' +
+          navItem("market", "行情", "i-activity") +
+          navItem("backtest", "回测", "i-flask") +
+          navItem("paper", "模拟盘", "i-wallet") +
+          navItem("strategy", "策略", "i-code") +
+        '</nav>' +
+        '<div class="q-rail-foot">' +
+          '<div class="q-clock" id="qClock"></div>' +
+          '<button class="q-back" id="qBackBtn" type="button"><svg><use href="#i-arrow-left"/></svg><span>返回对话</span></button>' +
+        '</div>' +
+      '</aside>' +
+      '<section class="q-content">' +
+        '<header class="q-topbar"><div><h1 id="qTitle">行情</h1><p class="q-subtitle" id="qSubtitle"></p></div>' +
+        '<div class="q-actions" id="qActions"></div></header>' +
+        '<div class="q-body" id="qBody"></div>' +
+      '</section>' +
+      '<div class="q-toast-host" id="qToast" aria-live="polite"></div>' +
+      '</div>';
+  }
+
+  function navItem(view, label, icon) {
+    return '<button class="q-nav-item" type="button" data-view="' + view + '" data-icon="' + icon + '">' +
+      '<svg><use href="#' + icon + '"/></svg><span>' + label + '</span></button>';
+  }
+
+  function mount() {
+    var root = $("#quantMain");
+    if (!root) return false;
+    if (!state.mounted) {
+      root.innerHTML = shellHtml();
+      bindShell();
+      state.mounted = true;
+    }
+    return true;
+  }
+
+  function openQuant(view) {
+    if (!mount()) return;
+    if (view) state.view = view;
+    document.body.classList.add("quant-mode");
+    $("#quantMain").hidden = false;
+    render();
+    boot();
+    if (!clockTimer) {
+      clockTimer = setInterval(updateClock, 1000);
+    }
+    updateClock();
+  }
+
+  function closeQuant() {
+    document.body.classList.remove("quant-mode");
+    var root = $("#quantMain");
+    if (root) root.hidden = true;
+    if (clockTimer) { clearInterval(clockTimer); clockTimer = null; }
+    destroyCharts();
+  }
+
+  function bindShell() {
+    var root = $("#quantMain");
+    root.addEventListener("click", function (ev) {
+      var nav = ev.target.closest("[data-view]");
+      if (nav) {
+        state.view = nav.getAttribute("data-view");
+        render();
+        return;
+      }
+    });
+    $("#qBackBtn").addEventListener("click", closeQuant);
+    var entry = $("#quantEntryBtn");
+    if (entry) entry.addEventListener("click", function () { openQuant(); });
+  }
+
+  function updateClock() {
+    var el = $("#qClock");
+    if (!el || !state.status) return;
+    var c = state.status.clock || {};
+    var phaseMap = {
+      open: "连续竞价", auction: "集合竞价", pre: "盘前", break: "午间休市",
+      lunch: "午间休市", closed: "已收盘", weekend: "周末休市",
+    };
+    var name = phaseMap[c.phase] || "—";
+    el.innerHTML = '<span class="q-clock-dot ' + (c.isOpen ? "is-open" : "") + '"></span>' +
+      '<span class="q-clock-text">' + esc(c.time || "--:--:--") + '</span>' +
+      '<span class="q-clock-phase">' + esc(name) + '</span>';
+  }
+
+  /* ---------------- 引导 ---------------- */
+
+  async function boot() {
+    if (state.busy) return;
+    if (state.ready) return;
+    setBusy(true);
+    try {
+      state.status = await api("/status");
+      updateClock();
+      state.ready = !!state.status.ready;
+      if (!state.ready) {
+        render();
+        return;
+      }
+      await Promise.all([loadStrategies(), loadWatchlist()]);
+      await loadQuotes();
+      render();
+    } catch (err) {
+      state.initError = err.message;
+      render();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function startInit() {
+    setBusy(true);
+    try {
+      var res = await api("/init", { method: "POST", body: JSON.stringify({ syncBars: true }) });
+      var jobId = res.barsJob || res.symbolsJob;
+      state.job = null;
+      if (jobId) {
+        await pollJob(jobId);
+      } else {
+        await boot();
+      }
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      setBusy(false);
+      state.status = await api("/status").catch(function () { return state.status; });
+      state.ready = !!(state.status && state.status.ready);
+      if (state.ready) await boot();
+      else render();
+    }
+  }
+
+  async function pollJob(jobId) {
+    var started = Date.now();
+    for (;;) {
+      var res = await api("/jobs/" + jobId);
+      state.job = res.job;
+      render();
+      if (res.job.status !== "running") break;
+      if (Date.now() - started > 300000) break;
+      await new Promise(function (r) { setTimeout(r, 700); });
+    }
+    state.job = null;
+    state.status = await api("/status").catch(function () { return state.status; });
+    state.ready = !!(state.status && state.status.ready);
+    if (state.ready) {
+      if (!state.watchlist.members.length) await loadWatchlist().catch(function () {});
+      await loadQuotes().catch(function () {});
+    }
+    render();
+  }
+
+  /* ---------------- 数据加载 ---------------- */
+
+  async function loadStrategies() {
+    var res = await api("/strategies");
+    state.strategies = res.meta || [];
+    state.saved = res.saved || [];
+    if (!state.strategyParams[state.strategyKind]) {
+      var meta = findMeta(state.strategyKind);
+      var params = {};
+      (meta ? meta.params : []).forEach(function (p) { params[p.key] = p.default; });
+      state.strategyParams = params;
+    }
+  }
+
+  function findMeta(kind) {
+    for (var i = 0; i < state.strategies.length; i += 1) {
+      if (state.strategies[i].kind === kind) return state.strategies[i];
+    }
+    return null;
+  }
+
+  async function loadWatchlist(name) {
+    var q = name ? "?name=" + encodeURIComponent(name) : "";
+    var res = await api("/watchlist" + q);
+    state.watchlist = { name: res.active, lists: res.lists || [], members: res.members || [] };
+  }
+
+  async function loadQuotes() {
+    var res = await api("/quotes?watchlist=" + encodeURIComponent(state.watchlist.name));
+    state.quotes = res.quotes || [];
+    if (res.clock && state.status) state.status.clock = res.clock;
+    if (!state.selected && state.quotes.length) state.selected = state.quotes[0].secid;
+  }
+
+  async function loadKline(secid, period) {
+    if (!secid) return;
+    state.klinePeriod = period || state.klinePeriod;
+    var res = await api("/kline?secid=" + encodeURIComponent(secid) + "&period=" + state.klinePeriod + "&limit=400");
+    state.kline = res;
+  }
+
+  async function loadMovers() {
+    var res = await api("/market/movers?size=12&sort=f3&order=1");
+    state.movers = res.items || [];
+  }
+
+  async function loadBacktests() {
+    var res = await api("/backtests?limit=12");
+    state.backtests = res.items || [];
+  }
+
+  async function loadAccounts() {
+    var res = await api("/accounts");
+    state.accounts = res.items || [];
+  }
+
+  async function loadAccount(id) {
+    var res = await api("/accounts/" + encodeURIComponent(id));
+    state.account = res.account;
+  }
+
+  /* ---------------- 渲染 ---------------- */
+
+  var TITLES = {
+    market: ["行情", "自选池实时行情 · 日线与指标"],
+    backtest: ["策略回测", "A股规则撮合：T+1 · 涨跌停 · 停牌 · 费用 · 滑点"],
+    paper: ["模拟盘", "实时行情驱动的虚拟账户，交易时段自动撮合"],
+    strategy: ["策略库", "内置策略参数化配置，可保存复用"],
+  };
+
+  function render() {
+    var root = $("#quantMain");
+    if (!root || !state.mounted) return;
+    destroyCharts();
+    var t = TITLES[state.view] || TITLES.market;
+    $("#qTitle").textContent = t[0];
+    $("#qSubtitle").textContent = t[1];
+    $$(".q-nav-item", root).forEach(function (b) {
+      b.classList.toggle("is-active", b.getAttribute("data-view") === state.view);
+    });
+
+    var body = $("#qBody");
+    if (!state.ready) {
+      body.innerHTML = initHtml();
+      bindInit();
+      $("#qActions").innerHTML = "";
+      return;
+    }
+    if (state.view === "market") { body.innerHTML = marketHtml(); bindMarket(); }
+    else if (state.view === "backtest") { body.innerHTML = backtestHtml(); bindBacktest(); }
+    else if (state.view === "paper") { body.innerHTML = paperHtml(); bindPaper(); }
+    else { body.innerHTML = strategyHtml(); bindStrategy(); }
+  }
+
+  /* ---------------- 未初始化 ---------------- */
+
+  function initHtml() {
+    if (state.initError) {
+      return '<div class="q-panel q-empty"><h2>量化模块不可用</h2><p>' + esc(state.initError) + '</p></div>';
+    }
+    if (state.job) {
+      var p = state.job.total ? Math.round((state.job.done / state.job.total) * 100) : 5;
+      return '<div class="q-panel q-init">' +
+        '<h2>正在准备行情数据</h2>' +
+        '<p>' + esc(state.job.message || "同步中…") + '</p>' +
+        '<div class="q-progress"><i style="width:' + p + '%"></i></div>' +
+        '<p class="q-muted">' + state.job.done + ' / ' + state.job.total + '　' + esc(state.job.current || "") + '</p>' +
+        '</div>';
+    }
+    return '<div class="q-panel q-init">' +
+      '<span class="q-init-icon"><svg><use href="#i-database"/></svg></span>' +
+      '<h2>第一次使用，需要初始化数据</h2>' +
+      '<p>会拉取上证指数 10 年日线作为交易日历，并同步核心池 10 只股票的行情。约需 10~30 秒。</p>' +
+      '<button class="q-btn q-btn-primary" id="qInitBtn" type="button">开始初始化</button>' +
+      '</div>';
+  }
+
+  function bindInit() {
+    var btn = $("#qInitBtn");
+    if (btn) btn.addEventListener("click", startInit);
+  }
+
+  /* ---------------- 行情页 ---------------- */
+
+  function marketHtml() {
+    var rows = state.quotes.map(function (q) {
+      var active = q.secid === state.selected ? " is-active" : "";
+      return '<tr class="q-row' + active + '" data-secid="' + esc(q.secid) + '">' +
+        '<td class="q-code">' + esc(q.code) + '</td>' +
+        '<td class="q-name">' + esc(q.name || "—") + '</td>' +
+        '<td class="q-num">' + num(q.price) + '</td>' +
+        '<td class="q-num ' + signedClass(q.pct) + '">' + pct(q.pct / 100, 2) + '</td>' +
+        '<td class="q-num q-muted">' + money(q.amount) + '</td>' +
+        '</tr>';
+    }).join("");
+    if (!rows) rows = '<tr><td colspan="5" class="q-empty-cell">还没有自选标的</td></tr>';
+
+    var listOptions = (state.watchlist.lists || []).map(function (l) {
+      return '<option value="' + esc(l.name) + '"' + (l.name === state.watchlist.name ? " selected" : "") + '>' +
+        esc(l.name) + '（' + l.n + '）</option>';
+    }).join("");
+
+    var moverRows = state.movers.map(function (q) {
+      return '<tr><td class="q-code">' + esc(q.code) + '</td><td class="q-name">' + esc(q.name) + '</td>' +
+        '<td class="q-num">' + num(q.price) + '</td>' +
+        '<td class="q-num ' + signedClass(q.pct) + '">' + pct(q.pct / 100) + '</td>' +
+        '<td class="q-num q-muted">' + money(q.amount) + '</td></tr>';
+    }).join("");
+
+    return '' +
+      '<div class="q-market-grid">' +
+        '<section class="q-panel q-watch-panel">' +
+          '<header class="q-panel-head">' +
+            '<h2>自选池</h2>' +
+            '<div class="q-panel-tools">' +
+              '<select class="q-select q-select-sm" id="qWatchSelect">' + listOptions + '</select>' +
+              '<button class="q-btn q-btn-sm" id="qRefreshQuotes" type="button" title="刷新行情"><svg><use href="#i-refresh"/></svg>刷新</button>' +
+            '</div>' +
+          '</header>' +
+          '<div class="q-add-row">' +
+            '<input class="q-input" id="qAddSymbol" placeholder="代码或名称，如 600519 / 茅台" autocomplete="off">' +
+            '<button class="q-btn q-btn-sm q-btn-primary" id="qAddBtn" type="button">加入</button>' +
+          '</div>' +
+          '<div class="q-table-wrap"><table class="q-table q-table-hover"><thead><tr>' +
+            '<th>代码</th><th>名称</th><th class="q-num">现价</th><th class="q-num">涨跌幅</th><th class="q-num">成交额</th>' +
+          '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
+        '</section>' +
+        '<section class="q-panel q-chart-panel">' +
+          '<header class="q-panel-head"><h2 id="qChartTitle">' + esc(chartTitle()) + '</h2>' +
+            '<div class="q-panel-tools">' +
+              '<div class="q-seg" id="qPeriodSeg">' +
+                '<button type="button" data-period="1d" class="' + (state.klinePeriod === "1d" ? "is-active" : "") + '">日线</button>' +
+                '<button type="button" data-period="60m" class="' + (state.klinePeriod === "60m" ? "is-active" : "") + '">60分</button>' +
+                '<button type="button" data-period="15m" class="' + (state.klinePeriod === "15m" ? "is-active" : "") + '">15分</button>' +
+              '</div>' +
+              '<button class="q-btn q-btn-sm" id="qToBacktest" type="button"><svg><use href="#i-flask"/></svg>用此标的回测</button>' +
+            '</div>' +
+          '</header>' +
+          '<div class="q-chart-box"><canvas id="qKline"></canvas></div>' +
+          '<p class="q-chart-note">前复权 · 红涨绿跌 · 数据来源：东方财富</p>' +
+        '</section>' +
+      '</div>' +
+      '<section class="q-panel">' +
+        '<header class="q-panel-head"><h2>全市场涨幅榜</h2>' +
+          '<div class="q-panel-tools"><button class="q-btn q-btn-sm" id="qRefreshMovers" type="button">刷新</button></div>' +
+        '</header>' +
+        '<div class="q-table-wrap"><table class="q-table"><thead><tr>' +
+          '<th>代码</th><th>名称</th><th class="q-num">现价</th><th class="q-num">涨跌幅</th><th class="q-num">成交额</th>' +
+        '</tr></thead><tbody>' + (moverRows || '<tr><td colspan="5" class="q-empty-cell">加载中…</td></tr>') + '</tbody></table></div>' +
+      '</section>';
+  }
+
+  function chartTitle() {
+    if (!state.kline) return "选择左侧标的查看 K 线";
+    var info = state.kline;
+    var q = quoteOf(info.secid);
+    var price = q ? q.price : (info.bars.length ? info.bars[info.bars.length - 1].close : null);
+    var p = q ? q.pct : null;
+    return esc(info.name || info.secid) + ' <span class="q-chart-code">' + esc(info.secid.split(".")[1] || "") + '</span>' +
+      (price ? ' <span class="q-chart-price ' + signedClass(p) + '">' + num(price) + '</span>' : "") +
+      (p !== null && p !== undefined ? ' <span class="' + signedClass(p) + '">' + pct(p / 100) + '</span>' : "");
+  }
+
+  function quoteOf(secid) {
+    for (var i = 0; i < state.quotes.length; i += 1) {
+      if (state.quotes[i].secid === secid) return state.quotes[i];
+    }
+    return null;
+  }
+
+  function bindMarket() {
+    var root = $("#quantMain");
+    $$("tr.q-row", root).forEach(function (tr) {
+      tr.addEventListener("click", async function () {
+        state.selected = tr.getAttribute("data-secid");
+        await loadKline(state.selected);
+        render();
+      });
+    });
+    var sel = $("#qWatchSelect");
+    if (sel) {
+      sel.addEventListener("change", async function () {
+        await loadWatchlist(sel.value);
+        state.selected = null;
+        await loadQuotes();
+        if (state.selected) await loadKline(state.selected);
+        render();
+      });
+    }
+    var refresh = $("#qRefreshQuotes");
+    if (refresh) {
+      refresh.addEventListener("click", async function () {
+        try { await loadQuotes(); render(); toast("行情已刷新"); }
+        catch (err) { toast(err.message, "error"); }
+      });
+    }
+    var addBtn = $("#qAddBtn");
+    var addInput = $("#qAddSymbol");
+    if (addBtn && addInput) {
+      var doAdd = async function () {
+        var raw = addInput.value.trim();
+        if (!raw) return;
+        try {
+          var found = await api("/symbols?q=" + encodeURIComponent(raw) + "&limit=5");
+          var item = (found.items && found.items[0]) || (found.remote && found.remote[0]);
+          if (!item) { toast("没找到 " + raw, "error"); return; }
+          await api("/watchlist", { method: "POST", body: JSON.stringify({ name: state.watchlist.name, action: "add", secids: [item.secid] }) });
+          await loadWatchlist();
+          await loadQuotes();
+          addInput.value = "";
+          state.selected = item.secid;
+          await loadKline(item.secid);
+          render();
+          toast("已加入 " + (item.name || item.code));
+        } catch (err) { toast(err.message, "error"); }
+      };
+      addBtn.addEventListener("click", doAdd);
+      addInput.addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); doAdd(); } });
+    }
+    $$("#qPeriodSeg button", root).forEach(function (b) {
+      b.addEventListener("click", async function () {
+        try {
+          await loadKline(state.selected, b.getAttribute("data-period"));
+          render();
+        } catch (err) { toast(err.message, "error"); }
+      });
+    });
+    var toBt = $("#qToBacktest");
+    if (toBt) {
+      toBt.addEventListener("click", function () {
+        if (!state.selected) { toast("先选一个标的", "error"); return; }
+        state.backtestSymbols = [state.selected];
+        state.view = "backtest";
+        render();
+      });
+    }
+    var rm = $("#qRefreshMovers");
+    if (rm) rm.addEventListener("click", async function () {
+      try { await loadMovers(); render(); } catch (err) { toast(err.message, "error"); }
+    });
+
+    // 图表
+    var canvas = $("#qKline");
+    if (canvas && window.QuantCharts && state.kline && state.kline.bars.length) {
+      try {
+        var bars = state.kline.bars;
+        var closes = bars.map(function (b) { return b.close; });
+        var ma = [
+          { label: "MA5", values: sma(closes, 5) },
+          { label: "MA10", values: sma(closes, 10) },
+          { label: "MA20", values: sma(closes, 20) },
+        ];
+        state.charts.push(window.QuantCharts.candles(canvas, { bars: bars, ma: ma }));
+      } catch (err) {
+        toast("图表渲染失败：" + err.message, "error");
+      }
+    }
+    if (!state.kline && state.selected) {
+      loadKline(state.selected).then(render).catch(function (err) { toast(err.message, "error"); });
+    }
+    if (!state.movers.length) {
+      loadMovers().then(render).catch(function () {});
+    }
+  }
+
+  /** 前端算 MA，省一次请求；数据不足处返回 null */
+  function sma(values, period) {
+    var out = [];
+    var sum = 0;
+    for (var i = 0; i < values.length; i += 1) {
+      sum += values[i];
+      if (i >= period) sum -= values[i - period];
+      out.push(i >= period - 1 ? sum / period : null);
+    }
+    return out;
+  }
+
+  /* ---------------- 回测页 ---------------- */
+
+  function paramFields(kind, params) {
+    var meta = findMeta(kind);
+    if (!meta) return "";
+    return meta.params.map(function (p) {
+      var v = params[p.key] === undefined ? p.default : params[p.key];
+      return '<label class="q-field"><span>' + esc(p.label) + '</span>' +
+        '<input class="q-input" type="number" data-param="' + esc(p.key) + '" value="' + esc(v) + '"' +
+        (p.min !== undefined ? ' min="' + p.min + '"' : "") + (p.max !== undefined ? ' max="' + p.max + '"' : "") +
+        (p.step !== undefined ? ' step="' + p.step + '"' : "") + '></label>';
+    }).join("");
+  }
+
+  function strategyOptions(selected) {
+    return state.strategies.map(function (s) {
+      return '<option value="' + esc(s.kind) + '"' + (s.kind === selected ? " selected" : "") + '>' + esc(s.name) + '</option>';
+    }).join("");
+  }
+
+  function watchSymbolsDefault() {
+    if (state.backtestSymbols && state.backtestSymbols.length) return state.backtestSymbols.slice();
+    return state.watchlist.members.map(function (m) { return m.secid; });
+  }
+
+  function symbolChecklist(selected) {
+    var chosen = selected || watchSymbolsDefault();
+    return state.watchlist.members.map(function (m) {
+      var on = chosen.indexOf(m.secid) >= 0 ? " checked" : "";
+      return '<label class="q-check"><input type="checkbox" value="' + esc(m.secid) + '"' + on + '><span>' +
+        esc(m.name || m.secid) + ' <em>' + esc(m.secid.split(".")[1]) + '</em></span></label>';
+    }).join("");
+  }
+
+  function defaultFrom() {
+    var d = new Date();
+    d.setFullYear(d.getFullYear() - 3);
+    return d.toISOString().slice(0, 10);
+  }
+
+  function backtestHtml() {
+    var bt = state.backtest;
+    var result = "";
+    if (bt) {
+      var m = bt.metrics;
+      var cards = [
+        ["总收益", pct(m.totalReturn), signedClass(m.totalReturn)],
+        ["年化", pct(m.cagr), signedClass(m.cagr)],
+        ["最大回撤", pct(-m.maxDrawdown), "q-down"],
+        ["夏普", num(m.sharpe), ""],
+        ["胜率", pct(m.winRate, 1), ""],
+        ["基准", pct(m.benchmarkReturn), signedClass(m.benchmarkReturn)],
+        ["超额", pct(m.excessReturn), signedClass(m.excessReturn)],
+        ["成交", String(bt.trades.length) + " 笔", ""],
+      ].map(function (c) {
+        return '<div class="q-metric"><span>' + c[0] + '</span><strong class="' + c[2] + '">' + c[1] + '</strong></div>';
+      }).join("");
+
+      var warn = (bt.warnings || []).map(function (w) {
+        return '<li>' + esc(w) + '</li>';
+      }).join("");
+
+      var tradeRows = bt.trades.slice(0, 80).map(function (t) {
+        return '<tr><td>' + esc(t.date) + '</td><td class="q-code">' + esc(t.secid.split(".")[1]) + '</td>' +
+          '<td class="' + (t.side === "buy" ? "q-up" : "q-down") + '">' + (t.side === "buy" ? "买入" : "卖出") + '</td>' +
+          '<td class="q-num">' + t.qty + '</td><td class="q-num">' + num(t.price) + '</td>' +
+          '<td class="q-num">' + money(t.amount) + '</td>' +
+          '<td class="q-num ' + signedClass(t.pnl) + '">' + (t.pnl === null || t.pnl === undefined ? "—" : money(t.pnl)) + '</td>' +
+          '<td class="q-muted">' + esc(t.reason || "") + '</td></tr>';
+      }).join("");
+
+      result = '' +
+        '<section class="q-panel q-result">' +
+          '<header class="q-panel-head"><h2>' + esc(bt.strategy.name || bt.strategy.kind) + ' · ' +
+            esc(formatSymbols(bt.config.symbols)) + '</h2>' +
+            '<span class="q-muted">' + esc(bt.config.from) + ' ~ ' + esc(bt.config.to) + '　' + bt.equity.length + ' 个交易日</span>' +
+          '</header>' +
+          (warn ? '<ul class="q-warnings">' + warn + '</ul>' : "") +
+          '<div class="q-metrics">' + cards + '</div>' +
+          '<div class="q-chart-stack">' +
+            '<div class="q-chart-block"><h3>净值曲线（红：策略　灰：沪深300）</h3><div class="q-chart-box q-chart-sm"><canvas id="qEquity"></canvas></div></div>' +
+            '<div class="q-chart-block"><h3>回撤</h3><div class="q-chart-box q-chart-xs"><canvas id="qDrawdown"></canvas></div></div>' +
+            '<div class="q-chart-block"><h3>月度收益</h3><div class="q-chart-box q-chart-sm"><canvas id="qMonthly"></canvas></div></div>' +
+          '</div>' +
+          '<details class="q-details"><summary>成交明细（' + bt.trades.length + ' 笔）</summary>' +
+            '<div class="q-table-wrap"><table class="q-table q-table-sm"><thead><tr>' +
+            '<th>日期</th><th>代码</th><th>方向</th><th class="q-num">数量</th><th class="q-num">价格</th>' +
+            '<th class="q-num">金额</th><th class="q-num">盈亏</th><th>原因</th>' +
+            '</tr></thead><tbody>' + (tradeRows || '<tr><td colspan="8" class="q-empty-cell">没有成交</td></tr>') + '</tbody></table></div>' +
+          '</details>' +
+        '</section>';
+    }
+
+    var history = state.backtests.map(function (item) {
+      return '<tr data-bt="' + esc(item.id) + '" class="q-row"><td>' + esc((item.createdAt || "").replace("T", " ")) + '</td>' +
+        '<td>' + esc(item.strategy.name || item.strategy.kind || "—") + '</td>' +
+        '<td class="q-num ' + signedClass(item.metrics.totalReturn) + '">' + pct(item.metrics.totalReturn) + '</td>' +
+        '<td class="q-num">' + pct(-(item.metrics.maxDrawdown || 0)) + '</td>' +
+        '<td class="q-num">' + num(item.metrics.sharpe) + '</td>' +
+        '<td class="q-muted">' + (item.status === "done" ? "完成" : item.status) + '</td></tr>';
+    }).join("");
+
+    return '' +
+      '<div class="q-bt-grid">' +
+        '<section class="q-panel q-bt-form">' +
+          '<header class="q-panel-head"><h2>回测配置</h2></header>' +
+          '<div class="q-form">' +
+            '<label class="q-field"><span>策略</span><select class="q-input" id="qBtStrategy">' +
+              strategyOptions(state.strategyKind) + '</select></label>' +
+            '<div class="q-params" id="qBtParams">' + paramFields(state.strategyKind, state.strategyParams) + '</div>' +
+            '<div class="q-field"><span>标的</span><div class="q-checks" id="qBtSymbols">' + symbolChecklist() + '</div></div>' +
+            '<div class="q-form-row">' +
+              '<label class="q-field"><span>开始</span><input class="q-input" type="date" id="qBtFrom" value="' + defaultFrom() + '"></label>' +
+              '<label class="q-field"><span>结束</span><input class="q-input" type="date" id="qBtTo" value=""></label>' +
+            '</div>' +
+            '<div class="q-form-row">' +
+              '<label class="q-field"><span>初始资金</span><input class="q-input" type="number" id="qBtCash" value="100000" step="10000"></label>' +
+              '<label class="q-field"><span>最大持仓数</span><input class="q-input" type="number" id="qBtMaxPos" value="0" min="0"></label>' +
+            '</div>' +
+            '<div class="q-form-row">' +
+              '<label class="q-field"><span>止损（0=关）</span><input class="q-input" type="number" id="qBtStop" value="0" min="0" max="0.5" step="0.01"></label>' +
+              '<label class="q-field"><span>滑点（0.0005=5bp）</span><input class="q-input" type="number" id="qBtSlip" value="0.0005" min="0" step="0.0001"></label>' +
+            '</div>' +
+            '<div class="q-form-row">' +
+              '<label class="q-field"><span>调仓阈值带</span><input class="q-input" type="number" id="qBtBand" value="0.15" min="0" max="1" step="0.05"></label>' +
+              '<label class="q-field"><span>基准</span><select class="q-input" id="qBtBench">' +
+                '<option value="1.000300">沪深300</option><option value="1.000001">上证指数</option><option value="1.000905">中证500</option>' +
+              '</select></label>' +
+            '</div>' +
+            '<button class="q-btn q-btn-primary q-btn-block" id="qBtRun" type="button"' + (state.busy ? " disabled" : "") + '>' +
+              '<svg><use href="#i-play"/></svg>' + (state.busy ? "回测中…" : "运行回测") + '</button>' +
+            '<p class="q-hint">收盘出信号、次日开盘成交；佣金万 2.5（最低 5 元）、印花税 0.05%、过户费 0.001%。</p>' +
+          '</div>' +
+        '</section>' +
+        '<div class="q-bt-result">' + (result || '<section class="q-panel q-empty-block"><h2>还没有回测结果</h2><p>选择策略与标的后点击「运行回测」。</p></section>') + '</div>' +
+      '</div>' +
+      '<section class="q-panel">' +
+        '<header class="q-panel-head"><h2>历史回测</h2></header>' +
+        '<div class="q-table-wrap"><table class="q-table"><thead><tr>' +
+          '<th>时间</th><th>策略</th><th class="q-num">总收益</th><th class="q-num">最大回撤</th><th class="q-num">夏普</th><th>状态</th>' +
+        '</tr></thead><tbody>' + (history || '<tr><td colspan="6" class="q-empty-cell">暂无记录</td></tr>') + '</tbody></table></div>' +
+      '</section>';
+  }
+
+  function formatSymbols(list) {
+    if (!list) return "";
+    var names = list.map(function (secid) {
+      var info = state.watchlist.members.filter(function (m) { return m.secid === secid; })[0];
+      return (info && info.name) ? info.name : secid.split(".")[1];
+    });
+    return names.slice(0, 4).join("、") + (names.length > 4 ? " 等 " + names.length + " 只" : "");
+  }
+
+  function bindBacktest() {
+    var sel = $("#qBtStrategy");
+    if (sel) {
+      sel.addEventListener("change", function () {
+        state.strategyKind = sel.value;
+        var meta = findMeta(sel.value);
+        state.strategyParams = {};
+        (meta ? meta.params : []).forEach(function (p) { state.strategyParams[p.key] = p.default; });
+        $("#qBtParams").innerHTML = paramFields(state.strategyKind, state.strategyParams);
+      });
+    }
+    var run = $("#qBtRun");
+    if (run) run.addEventListener("click", runBacktest);
+    $$("tr[data-bt]").forEach(function (tr) {
+      tr.addEventListener("click", async function () {
+        try {
+          var res = await api("/backtests/" + tr.getAttribute("data-bt"));
+          var b = res.backtest;
+          state.backtest = Object.assign({}, b, {
+            metrics: b.metrics || {}, equity: b.equity || [], trades: b.trades || [],
+            warnings: [], config: b.config || {}, strategy: b.strategy || { kind: b.strategy.kind },
+          });
+          render();
+        } catch (err) { toast(err.message, "error"); }
+      });
+    });
+    if (!state.backtests.length) {
+      loadBacktests().then(function () { render(); }).catch(function () {});
+    }
+    if (state.backtest) renderBacktestCharts();
+  }
+
+  function renderBacktestCharts() {
+    var bt = state.backtest;
+    if (!bt || !window.QuantCharts || !bt.equity.length) return;
+    var eq = bt.equity;
+    var eqCanvas = $("#qEquity");
+    if (eqCanvas) {
+      try {
+        var series = [{ label: "策略", points: eq.map(function (r) { return { x: r.date, y: r.equity }; }), color: "#e5484d", fill: true }];
+        if (eq[0].bench) {
+          series.push({ label: "沪深300", points: eq.map(function (r) { return { x: r.date, y: r.bench }; }), color: "#8b93a3", dashed: true });
+        }
+        state.charts.push(window.QuantCharts.line(eqCanvas, { series: series, baseline: bt.config.initialCash }));
+      } catch (err) { /* ignore */ }
+    }
+    var ddCanvas = $("#qDrawdown");
+    if (ddCanvas) {
+      try {
+        state.charts.push(window.QuantCharts.drawdown(ddCanvas, {
+          points: eq.map(function (r) { return { date: r.date, dd: r.dd || 0 }; }),
+        }));
+      } catch (err) { /* ignore */ }
+    }
+    var mCanvas = $("#qMonthly");
+    if (mCanvas && bt.metrics.monthly) {
+      try {
+        state.charts.push(window.QuantCharts.heatmap(mCanvas, { months: bt.metrics.monthly }));
+      } catch (err) { /* ignore */ }
+    }
+  }
+
+  async function runBacktest() {
+    if (state.busy) return;
+    var symbols = $$("#qBtSymbols input:checked").map(function (i) { return i.value; });
+    if (!symbols.length) { toast("至少选一个标的", "error"); return; }
+    var params = {};
+    $$("#qBtParams input[data-param]").forEach(function (i) { params[i.getAttribute("data-param")] = Number(i.value); });
+    var body = {
+      symbols: symbols,
+      from: $("#qBtFrom").value,
+      to: $("#qBtTo").value,
+      initialCash: Number($("#qBtCash").value) || 100000,
+      maxPositions: Number($("#qBtMaxPos").value) || 0,
+      stopLossPct: Number($("#qBtStop").value) || 0,
+      slippage: Number($("#qBtSlip").value),
+      rebalanceBand: Number($("#qBtBand").value),
+      benchSecid: $("#qBtBench").value,
+      strategy: { kind: $("#qBtStrategy").value, params: params },
+    };
+    setBusy(true);
+    var btn = $("#qBtRun");
+    if (btn) { btn.disabled = true; btn.textContent = "回测中…"; }
+    try {
+      var res = await api("/backtest", { method: "POST", body: JSON.stringify(body) });
+      state.backtest = res.result;
+      state.backtests = [];
+      await loadBacktests().catch(function () {});
+      toast("回测完成：" + pct(res.result.metrics.totalReturn));
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      setBusy(false);
+      render();
+    }
+  }
+
+  /* ---------------- 模拟盘 ---------------- */
+
+  function paperHtml() {
+    if (state.account) return accountHtml();
+    var cards = state.accounts.map(function (a) {
+      return '<button class="q-acct-card" type="button" data-acct="' + esc(a.id) + '">' +
+        '<div class="q-acct-top"><strong>' + esc(a.name) + '</strong>' +
+        '<span class="q-badge ' + (a.status === "running" ? "q-badge-on" : "") + '">' + (a.status === "running" ? "运行中" : "已暂停") + '</span></div>' +
+        '<div class="q-acct-equity">' + money(a.equity) + '</div>' +
+        '<div class="q-acct-meta"><span class="' + signedClass(a.totalReturn) + '">' + pct(a.totalReturn) + '</span>' +
+        '<span class="q-muted">' + a.positions + ' 只持仓</span></div>' +
+        '<div class="q-acct-strategy">' + esc((a.strategy && strategyLabel(a.strategy.kind)) || "") + '</div>' +
+        '</button>';
+    }).join("");
+
+    return '' +
+      '<section class="q-panel">' +
+        '<header class="q-panel-head"><h2>新建模拟盘</h2></header>' +
+        '<div class="q-form q-form-inline">' +
+          '<label class="q-field"><span>名称</span><input class="q-input" id="qAcctName" placeholder="例如：均线测试"></label>' +
+          '<label class="q-field"><span>策略</span><select class="q-input" id="qAcctStrategy">' + strategyOptions(state.strategyKind) + '</select></label>' +
+          '<div class="q-params" id="qAcctParams">' + paramFields(state.strategyKind, state.strategyParams) + '</div>' +
+          '<label class="q-field"><span>初始资金</span><input class="q-input" type="number" id="qAcctCash" value="100000" step="10000"></label>' +
+          '<div class="q-field"><span>标的</span><div class="q-checks q-checks-inline" id="qAcctSymbols">' + symbolChecklist() + '</div></div>' +
+          '<button class="q-btn q-btn-primary" id="qAcctCreate" type="button"><svg><use href="#i-plus-circle"/></svg>创建并回放</button>' +
+        '</div>' +
+        '<p class="q-hint">创建后会自动用历史数据回放一段净值；之后在交易时段每 30 秒撮合一次。</p>' +
+      '</section>' +
+      '<section class="q-panel">' +
+        '<header class="q-panel-head"><h2>我的模拟盘</h2></header>' +
+        (cards ? '<div class="q-acct-grid">' + cards + '</div>' :
+          '<div class="q-empty-block"><h2>还没有模拟盘</h2><p>上面选好策略和标的创建一个试试。</p></div>') +
+      '</section>';
+  }
+
+  function strategyLabel(kind) {
+    var m = findMeta(kind);
+    return m ? m.name : kind;
+  }
+
+  function accountHtml() {
+    var a = state.account;
+    var posRows = a.positions.map(function (p) {
+      return '<tr><td class="q-code">' + esc(p.secid.split(".")[1]) + '</td><td>' + esc(p.name || "—") + '</td>' +
+        '<td class="q-num">' + p.qty + '</td><td class="q-num q-muted">' + p.avail + '</td>' +
+        '<td class="q-num">' + num(p.avgCost) + '</td><td class="q-num">' + num(p.lastPrice) + '</td>' +
+        '<td class="q-num ' + signedClass(p.pnl) + '">' + money(p.pnl) + '</td>' +
+        '<td class="q-num ' + signedClass(p.pnlPct) + '">' + pct(p.pnlPct) + '</td></tr>';
+    }).join("");
+
+    var orderRows = a.orders.map(function (o) {
+      return '<tr><td class="q-muted">' + esc((o.ts || "").replace("T", " ")) + '</td>' +
+        '<td class="q-code">' + esc(o.secid.split(".")[1]) + '</td>' +
+        '<td class="' + (o.side === "buy" ? "q-up" : "q-down") + '">' + (o.side === "buy" ? "买" : "卖") + '</td>' +
+        '<td class="q-num">' + o.qty + '</td>' +
+        '<td class="q-num">' + (o.fill_price ? num(o.fill_price) : "—") + '</td>' +
+        '<td><span class="q-badge ' + (o.status === "filled" ? "q-badge-on" : "q-badge-off") + '">' +
+        (o.status === "filled" ? "成交" : "拒绝") + '</span></td>' +
+        '<td class="q-muted">' + esc(o.reason || "") + '</td></tr>';
+    }).join("");
+
+    var eventRows = a.events.map(function (e) {
+      return '<li><span class="q-muted">' + esc((e.ts || "").replace("T", " ")) + '</span> ' + esc(e.message) + '</li>';
+    }).join("");
+
+    return '' +
+      '<div class="q-acct-head">' +
+        '<button class="q-btn q-btn-sm" id="qAcctBack" type="button"><svg><use href="#i-arrow-left"/></svg>全部账户</button>' +
+        '<h2>' + esc(a.name) + '</h2>' +
+        '<span class="q-badge ' + (a.status === "running" ? "q-badge-on" : "") + '">' + (a.status === "running" ? "运行中" : "已暂停") + '</span>' +
+        '<div class="q-acct-actions">' +
+          '<button class="q-btn q-btn-sm" id="qAcctTick" type="button"><svg><use href="#i-play"/></svg>立即撮合</button>' +
+          '<button class="q-btn q-btn-sm" id="qAcctReplay" type="button"><svg><use href="#i-refresh"/></svg>重新回放</button>' +
+          '<button class="q-btn q-btn-sm" id="qAcctToggle" type="button">' + (a.status === "running" ? "暂停" : "恢复") + '</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="q-metrics q-metrics-4">' +
+        '<div class="q-metric"><span>总资产</span><strong>' + money(a.equity) + '</strong></div>' +
+        '<div class="q-metric"><span>可用现金</span><strong>' + money(a.cash) + '</strong></div>' +
+        '<div class="q-metric"><span>持仓市值</span><strong>' + money(a.mv) + '</strong></div>' +
+        '<div class="q-metric"><span>累计收益</span><strong class="' + signedClass(a.totalReturn) + '">' + pct(a.totalReturn) + '</strong></div>' +
+      '</div>' +
+      '<div class="q-chart-block"><h3>净值曲线</h3><div class="q-chart-box q-chart-sm"><canvas id="qAcctNav"></canvas></div></div>' +
+      '<section class="q-panel"><header class="q-panel-head"><h2>持仓</h2></header>' +
+        '<div class="q-table-wrap"><table class="q-table"><thead><tr>' +
+        '<th>代码</th><th>名称</th><th class="q-num">数量</th><th class="q-num">可卖</th><th class="q-num">成本</th>' +
+        '<th class="q-num">现价</th><th class="q-num">盈亏</th><th class="q-num">收益率</th>' +
+        '</tr></thead><tbody>' + (posRows || '<tr><td colspan="8" class="q-empty-cell">空仓</td></tr>') + '</tbody></table></div>' +
+      '</section>' +
+      '<div class="q-two-col">' +
+        '<section class="q-panel"><header class="q-panel-head"><h2>委托记录</h2></header>' +
+          '<div class="q-table-wrap q-table-tall"><table class="q-table q-table-sm"><thead><tr>' +
+          '<th>时间</th><th>代码</th><th>方向</th><th class="q-num">数量</th><th class="q-num">成交价</th><th>状态</th><th>说明</th>' +
+          '</tr></thead><tbody>' + (orderRows || '<tr><td colspan="7" class="q-empty-cell">暂无委托</td></tr>') + '</tbody></table></div>' +
+        '</section>' +
+        '<section class="q-panel"><header class="q-panel-head"><h2>运行日志</h2></header>' +
+          '<ul class="q-events">' + (eventRows || '<li class="q-muted">暂无日志</li>') + '</ul>' +
+        '</section>' +
+      '</div>';
+  }
+
+  function bindPaper() {
+    var createBtn = $("#qAcctCreate");
+    if (createBtn) {
+      createBtn.addEventListener("click", async function () {
+        var symbols = $$("#qAcctSymbols input:checked").map(function (i) { return i.value; });
+        if (!symbols.length) { toast("至少选一个标的", "error"); return; }
+        var params = {};
+        $$("#qAcctParams input[data-param]").forEach(function (i) { params[i.getAttribute("data-param")] = Number(i.value); });
+        createBtn.disabled = true;
+        createBtn.textContent = "创建中…";
+        try {
+          var res = await api("/accounts", {
+            method: "POST",
+            body: JSON.stringify({
+              name: $("#qAcctName").value || "",
+              symbols: symbols,
+              initialCash: Number($("#qAcctCash").value) || 100000,
+              strategy: { kind: $("#qAcctStrategy").value, params: params },
+              replay: true,
+            }),
+          });
+          state.account = res.account;
+          await loadAccounts().catch(function () {});
+          toast("模拟盘已创建");
+          render();
+        } catch (err) {
+          toast(err.message, "error");
+          createBtn.disabled = false;
+          createBtn.textContent = "创建并回放";
+        }
+      });
+    }
+    var selAcct = $("#qAcctStrategy");
+    if (selAcct) {
+      selAcct.addEventListener("change", function () {
+        var meta = findMeta(selAcct.value);
+        var params = {};
+        (meta ? meta.params : []).forEach(function (p) { params[p.key] = p.default; });
+        $("#qAcctParams").innerHTML = paramFields(selAcct.value, params);
+      });
+    }
+    $$("[data-acct]").forEach(function (card) {
+      card.addEventListener("click", async function () {
+        try {
+          await loadAccount(card.getAttribute("data-acct"));
+          render();
+        } catch (err) { toast(err.message, "error"); }
+      });
+    });
+    var back = $("#qAcctBack");
+    if (back) back.addEventListener("click", function () { state.account = null; render(); });
+
+    var tick = $("#qAcctTick");
+    if (tick) tick.addEventListener("click", async function () {
+      tick.disabled = true;
+      try {
+        var res = await api("/accounts/" + state.account.id + "/tick", { method: "POST", body: "{}" });
+        state.account = res.account;
+        var skipped = res.result && res.result.skipped;
+        toast(skipped ? ("未撮合：" + (res.result.reason || "非交易时段")) : "已完成撮合");
+        render();
+      } catch (err) { toast(err.message, "error"); tick.disabled = false; }
+    });
+
+    var replay = $("#qAcctReplay");
+    if (replay) replay.addEventListener("click", async function () {
+      replay.disabled = true;
+      try {
+        var res = await api("/accounts/" + state.account.id + "/replay", { method: "POST", body: "{}" });
+        state.account = res.account;
+        toast("回放完成");
+        render();
+      } catch (err) { toast(err.message, "error"); replay.disabled = false; }
+    });
+
+    var toggle = $("#qAcctToggle");
+    if (toggle) toggle.addEventListener("click", async function () {
+      try {
+        var next = state.account.status === "running" ? "paused" : "running";
+        var res = await api("/accounts/" + state.account.id + "/status", {
+          method: "POST", body: JSON.stringify({ status: next }),
+        });
+        state.account = res.account;
+        await loadAccounts().catch(function () {});
+        render();
+      } catch (err) { toast(err.message, "error"); }
+    });
+
+    var navCanvas = $("#qAcctNav");
+    if (navCanvas && window.QuantCharts && state.account && state.account.nav.length) {
+      try {
+        var points = state.account.nav.map(function (r) { return { x: r.trade_date, y: r.nav }; });
+        state.charts.push(window.QuantCharts.line(navCanvas, {
+          series: [{ label: "净值", points: points, color: "#4d6bfe", fill: true }],
+          baseline: state.account.initialCash,
+        }));
+      } catch (err) { /* ignore */ }
+    }
+    if (!state.accounts.length && !state.account) {
+      loadAccounts().then(function () { render(); }).catch(function () {});
+    }
+  }
+
+  /* ---------------- 策略库 ---------------- */
+
+  function strategyHtml() {
+    var cards = state.strategies.map(function (s) {
+      var saved = state.saved.filter(function (x) { return x.kind === s.kind; });
+      var params = state.strategyParams;
+      return '<section class="q-panel q-strategy-card">' +
+        '<header class="q-panel-head"><h2>' + esc(s.name) + '</h2>' +
+        '<div class="q-panel-tools"><button class="q-btn q-btn-sm" data-use="' + esc(s.kind) + '" type="button">用它回测</button></div></header>' +
+        '<p class="q-desc">' + esc(s.description) + '</p>' +
+        '<div class="q-param-line">' + s.params.map(function (p) {
+          return '<span class="q-chip">' + esc(p.label) + '：' + esc(p.default) + '</span>';
+        }).join("") + '</div>' +
+        '<div class="q-saved">' + (saved.length ? saved.map(function (x) {
+          return '<span class="q-chip q-chip-soft">' + esc(x.name) + '</span>';
+        }).join("") : '<span class="q-muted">未保存参数组合</span>') + '</div>' +
+        '</section>';
+    }).join("");
+
+    return '' +
+      '<section class="q-panel">' +
+        '<header class="q-panel-head"><h2>策略说明</h2></header>' +
+        '<div class="q-strategy-grid">' + cards + '</div>' +
+      '</section>' +
+      '<section class="q-panel">' +
+        '<header class="q-panel-head"><h2>保存参数组合</h2></header>' +
+        '<div class="q-form q-form-inline">' +
+          '<label class="q-field"><span>策略</span><select class="q-input" id="qStgKind">' + strategyOptions(state.strategyKind) + '</select></label>' +
+          '<label class="q-field"><span>名称</span><input class="q-input" id="qStgName" placeholder="例如：茅台快线"></label>' +
+          '<div class="q-params" id="qStgParams">' + paramFields(state.strategyKind, state.strategyParams) + '</div>' +
+          '<button class="q-btn q-btn-primary" id="qStgSave" type="button">保存</button>' +
+        '</div>' +
+        '<div class="q-table-wrap"><table class="q-table"><thead><tr>' +
+        '<th>名称</th><th>策略</th><th>参数</th><th>更新时间</th><th></th></tr></thead><tbody>' +
+        (state.saved.map(function (x) {
+          return '<tr><td>' + esc(x.name) + '</td><td>' + esc(strategyLabel(x.kind)) + '</td>' +
+            '<td class="q-muted">' + esc(JSON.stringify(x.params)) + '</td>' +
+            '<td class="q-muted">' + esc((x.updatedAt || "").replace("T", " ")) + '</td>' +
+            '<td><button class="q-btn q-btn-sm q-btn-ghost" data-del="' + esc(x.id) + '" type="button">删除</button></td></tr>';
+        }).join("") || '<tr><td colspan="5" class="q-empty-cell">还没有保存的策略</td></tr>') +
+        '</tbody></table></div>' +
+      '</section>';
+  }
+
+  function bindStrategy() {
+    var kindSel = $("#qStgKind");
+    if (kindSel) {
+      kindSel.addEventListener("change", function () {
+        var meta = findMeta(kindSel.value);
+        var params = {};
+        (meta ? meta.params : []).forEach(function (p) { params[p.key] = p.default; });
+        $("#qStgParams").innerHTML = paramFields(kindSel.value, params);
+      });
+    }
+    var save = $("#qStgSave");
+    if (save) {
+      save.addEventListener("click", async function () {
+        var kind = $("#qStgKind").value;
+        var params = {};
+        $$("#qStgParams input[data-param]").forEach(function (i) { params[i.getAttribute("data-param")] = Number(i.value); });
+        try {
+          await api("/strategies", {
+            method: "POST",
+            body: JSON.stringify({ kind: kind, name: $("#qStgName").value || "", params: params }),
+          });
+          await loadStrategies();
+          toast("已保存");
+          render();
+        } catch (err) { toast(err.message, "error"); }
+      });
+    }
+    $$("[data-del]").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        try {
+          await api("/strategies/" + encodeURIComponent(btn.getAttribute("data-del")), { method: "DELETE" });
+          await loadStrategies();
+          render();
+        } catch (err) { toast(err.message, "error"); }
+      });
+    });
+    $$("[data-use]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.strategyKind = btn.getAttribute("data-use");
+        var meta = findMeta(state.strategyKind);
+        var params = {};
+        (meta ? meta.params : []).forEach(function (p) { params[p.key] = p.default; });
+        state.strategyParams = params;
+        state.view = "backtest";
+        render();
+      });
+    });
+  }
+
+  /* ---------------- 入口 ---------------- */
+
+  function init() {
+    var entry = $("#quantEntryBtn");
+    if (entry) entry.addEventListener("click", function () { openQuant(); });
+    if (window.location.hash === "#quant") openQuant();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+
+  window.WhaleQuant = {
+    open: openQuant,
+    close: closeQuant,
+    state: state,
+    refresh: function () { return boot(); },
+  };
+})();
