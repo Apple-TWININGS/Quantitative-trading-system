@@ -21,6 +21,7 @@ import { extractPptxText, extractDocxText, extractXlsxText } from "./pptx.mjs";
 import qrcode from "./vendor/qrcode.cjs";
 import { openDb } from "./quant/db.mjs";
 import { createQuantApi, initQuant } from "./quant/api.mjs";
+import { QUANT_TOOL_DEFS, runQuantTool, QUANT_TOOL_NAMES } from "./quant/tools.mjs";
 
 let SOURCE_FILE = "";
 try {
@@ -1699,6 +1700,12 @@ function toolLabel(name) {
     write_file: "写入文件",
     task_plan: "更新任务计划",
     get_current_time: "获取当前时间",
+    quant_quote: "查询行情",
+    quant_kline: "查看日线",
+    quant_backtest: "运行回测",
+    quant_screen: "市场榜单",
+    quant_watchlist: "自选池",
+    quant_strategies: "策略列表",
   }[name] || name;
 }
 
@@ -1708,6 +1715,12 @@ function toolDetail(name, args) {
   if (name === "write_file") return truncate((args.dry_run ? "[预演] " : "") + (args.path || ""), 180);
   if (name === "task_plan") return args.action === "read" ? "读取当前计划" : "更新计划";
   if (name === "get_current_time") return "本地时间";
+  if (name === "quant_quote") return truncate(args.symbols || "自选池", 180);
+  if (name === "quant_kline") return truncate(args.symbol || "", 180);
+  if (name === "quant_backtest") return truncate((args.symbols || "") + " · " + (args.strategy || "ma_cross"), 180);
+  if (name === "quant_screen") return args.order === "down" ? "跌幅榜" : args.order === "amount" ? "成交额榜" : "涨幅榜";
+  if (name === "quant_watchlist") return args.action === "add" ? "加入 " + truncate(args.symbols || "", 120) : "查看自选池";
+  if (name === "quant_strategies") return "可用策略";
   return "";
 }
 
@@ -1795,10 +1808,20 @@ const AGENT_TOOLS = [
       parameters: { type: "object", properties: {}, required: [] },
     },
   },
+  ...QUANT_TOOL_DEFS,
 ];
 
 async function executeAgentTool(name, args, ctx) {
   const { run, sse, stepId, callId } = ctx;
+  // 量化工具：只读行情与纯计算，不需要写盘审批
+  if (QUANT_TOOL_NAMES.has(name)) {
+    const result = await runQuantTool(name, args, { db: QUANT_DB });
+    return {
+      ok: !!result.ok,
+      summary: result.summary,
+      modelText: result.modelText,
+    };
+  }
   if (name === "web_search") {
     const query = String(args.query || "").trim();
     if (!query) return { ok: false, summary: "没有提供搜索词。", modelText: "错误：query 不能为空。" };
@@ -1976,6 +1999,7 @@ function agentSystemPrompt(workspace = WORKSPACE) {
     "12. 最终用中文 Markdown 总结：完成了什么、产出文件在哪里、下一步建议。未完成的步骤必须明确列出，不要只写「已完成」。",
     "",
     "当前时间：" + new Date().toLocaleString("zh-CN", { hour12: false }),
+    "量化工具：quant_quote 查实时行情，quant_kline 看日线摘要，quant_backtest 跑真实规则回测，quant_screen 看涨跌幅/成交额榜，quant_watchlist 管理自选池，quant_strategies 查可用策略。用户问行情、走势、回测、选股时优先用这些工具拿真实数据，不要凭记忆编造价格或收益。",
     "对话是默认入口；Agent 只在被明确需要时工作，不要为了展示能力而调用无关工具。",
   ].join("\n");
 }

@@ -28,6 +28,9 @@ $assets = [ordered]@{
   "markdown.js" = "markdown.js"
   "markdown-worker.js" = "markdown-worker.js"
   "deepseek-icon.png" = "deepseek-icon.png"
+  "quant.css" = "quant.css"
+  "quant.js" = "quant.js"
+  "charts.js" = "charts.js"
 }
 $seaConfig = [ordered]@{
   main = "build/sea-app.cjs"
