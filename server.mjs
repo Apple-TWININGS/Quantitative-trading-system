@@ -1815,7 +1815,7 @@ async function executeAgentTool(name, args, ctx) {
   const { run, sse, stepId, callId } = ctx;
   // 量化工具：只读行情与纯计算，不需要写盘审批
   if (QUANT_TOOL_NAMES.has(name)) {
-    const result = await runQuantTool(name, args, { db: QUANT_DB });
+    const result = await runQuantTool(name, args, { db: QUANT_DB, dataRoot: DATA_ROOT });
     return {
       ok: !!result.ok,
       summary: result.summary,

@@ -510,6 +510,26 @@ body.quant-mode .app-shell { display: block; }
   .q-metric strong { font-size: 16px; }
 }
 
+/* ---------- 自定义策略 ---------- */
+
+.q-custom-editor { margin-top: 12px; }
+.q-textarea {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  resize: vertical;
+  outline: none;
+}
+.q-textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.q-inline-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.q-error-text { color: var(--danger) !important; }
+
 /* ---------- 信号与寻优 ---------- */
 
 .q-signal-panel { border-left: 3px solid var(--accent); }

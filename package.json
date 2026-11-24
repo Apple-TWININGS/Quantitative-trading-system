@@ -6,7 +6,7 @@
   "description": "Chat-first DeepSeek web client with an approval-gated Agent mode.",
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test tests/indicators.test.mjs tests/metrics.test.mjs tests/factors.test.mjs tests/factor-eval.test.mjs tests/attribution.test.mjs tests/risk.test.mjs tests/engine.test.mjs tests/factor-strategy.test.mjs tests/optimize.test.mjs tests/signals.test.mjs tests/paper.test.mjs tests/tools.test.mjs",
+    "test": "node --test tests/indicators.test.mjs tests/metrics.test.mjs tests/factors.test.mjs tests/factor-eval.test.mjs tests/attribution.test.mjs tests/risk.test.mjs tests/engine.test.mjs tests/factor-strategy.test.mjs tests/optimize.test.mjs tests/signals.test.mjs tests/custom-integration.test.mjs tests/paper.test.mjs tests/tools.test.mjs",
     "build:exe": "powershell -NoProfile -ExecutionPolicy Bypass -File build-exe.ps1"
   },
   "engines": {

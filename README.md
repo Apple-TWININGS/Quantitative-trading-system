@@ -160,6 +160,51 @@ Agent 也能调用（`quant_optimize`，最多 12 组），完整寻优在工作
 
 信号落库，同时写成 Markdown 晨报 `agent-workspace/reports/signals-YYYY-MM-DD.md`，Agent 可以直接读取并基于它写盘前简报。
 
+## 自定义策略与 AI 辅助开发
+
+除了 8 个内置策略，你可以直接写自己的策略文件，也可以让 Agent 帮你写。
+
+```js
+// agent-workspace/strategies/my_ma.js
+({
+  kind: "custom_ma_hold",
+  name: "均线持有",
+  params: [{ key: "window", label: "均线窗口", type: "number", default: 10, min: 3, max: 60 }],
+  decide(ctx, prepared, params) {
+    const out = {};
+    for (const secid of ctx.symbols) {
+      const i = ctx.idx(secid);
+      if (i < params.window) continue;
+      const s = ctx.series(secid);
+      let sum = 0;
+      for (let k = i - params.window + 1; k <= i; k += 1) sum += s.close[k];
+      if (s.close[i] > sum / params.window) out[secid] = 1;
+    }
+    const keys = Object.keys(out);
+    if (!keys.length) return out;
+    for (const k of keys) out[k] = 1 / keys.length;
+    return out;
+  }
+})
+```
+
+工作台「策略 → 自定义策略」里可以启用、粘贴编辑、校验、删除。启用后自定义策略会出现在回测和模拟盘的下拉里，和内置策略完全平等。
+
+![自定义策略](screenshots/quant-custom.png)
+
+**安全模型**（必须知道）：
+
+- 策略在 `node:vm` 独立上下文里执行，不提供 `require`/`process`/`fs`/`fetch`/`import`，初始化 800ms 超时，代码上限 200KB；
+- **默认关闭**，启用前需要确认；关闭时只列文件名，不执行任何代码；
+- `decide` 抛异常或返回非法权重只影响当天信号，回测不会崩，异常会写进结果的 warnings；
+- **vm 不是硬安全边界**——它挡误用，挡不住刻意逃逸。这个目录只放你自己信任的代码。
+
+**AI 闭环**：Agent 有 `quant_strategy_spec`（拿到规范与示例）和 `quant_strategy_validate`（校验 + 临时跑 120 日小回测）两个工具。典型用法是在对话里说：
+
+> 帮我写一个"20 日新高突破 + 成交量放大"的策略
+
+Agent 会先读规范，再用 `write_file` 写进 `strategies/`（走 diff 审批），然后自己校验一遍；你确认后在工作台启用即可回测。
+
 ## AI 投研助手
 
 界面保留对话与 Agent 入口（聊天本体与 DeepSeek 网页端的完整说明见兄弟库 [WEB-DEEPSEEK-with-Agent](https://github.com/Apple-TWININGS/WEB-DEEPSEEK-with-Agent)）。这里的重点是：Agent 能直接调用量化工具，用真实数据回答，而不是凭记忆编造价格。
@@ -175,6 +220,8 @@ Agent 也能调用（`quant_optimize`，最多 12 组），完整寻优在工作
 | `quant_signals` | 当日信号与晨报 |
 | `quant_pool` / `quant_watchlist` | 选股池 / 自选池管理 |
 | `quant_strategies` | 可用策略与参数名 |
+| `quant_strategy_spec` | 自定义策略的开发规范与示例 |
+| `quant_strategy_validate` | 校验自定义策略并做 120 日快测 |
 
 工具全部只读或纯计算，不写盘、不下单，因此不走 diff 审批。
 
@@ -195,7 +242,8 @@ quant/
   signals.mjs         信号生成、晨报、收盘调度
   indicators.mjs      技术指标
   metrics.mjs         绩效指标
-  strategies.mjs      策略注册表（8 个内置策略）
+  strategies.mjs      策略注册表（8 个内置策略 + 自定义策略挂载）
+  custom-strategies.mjs 自定义策略的 vm 沙箱加载与校验
   risk.mjs            组合风控六条规则
   engine.mjs          回测引擎（A 股撮合 + 预热窗口 + 风控层）
   optimize.mjs        参数寻优（样本内/外分割 + 过拟合诊断）
@@ -216,7 +264,7 @@ quant.css             工作台样式
 npm test
 ```
 
-**129 个用例**，全部合成数据、不联网：指标数值、绩效口径、因子计算与检验、组合风控六条规则、A 股撮合（T+1/涨跌停/停牌/止损）、因子策略集成、参数寻优分割、信号生成、归因口径、模拟盘回放、Agent 工具。
+**133 个用例**，全部合成数据、不联网：指标数值、绩效口径、因子计算与检验、组合风控六条规则、A 股撮合（T+1/涨跌停/停牌/止损）、因子策略集成、参数寻优分割、信号生成、自定义策略沙箱与加载、归因口径、模拟盘回放、Agent 工具。
 
 手动验证（会联网）：
 

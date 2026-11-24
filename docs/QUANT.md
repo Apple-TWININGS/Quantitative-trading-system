@@ -18,7 +18,8 @@ quant/            服务端模块（全部零依赖，Node 20+ ESM）
   signals.mjs     信号生成、晨报文件、收盘调度
   indicators.mjs  技术指标
   metrics.mjs     绩效指标
-  strategies.mjs  策略注册表
+  strategies.mjs  策略注册表（内置 + 自定义挂载）
+  custom-strategies.mjs 自定义策略的 vm 沙箱加载与校验
   risk.mjs        组合风控
   engine.mjs      回测引擎
   optimize.mjs    参数寻优（样本内/外分割 + 过拟合诊断）
@@ -295,6 +296,12 @@ const picks = selectTop(combined.scores, topN);                       // 下标�
 | GET | `/report/latest` | 最近一份信号晨报（含正文） |
 | POST | `/optimize` | 提交参数寻优任务，返回 job id；结果在 `/jobs/:id` 的 `result` 里 |
 | GET | `/risk-rules` | 风控规则说明与默认值 |
+| GET | `/strategies/custom` | 自定义策略列表、启用状态、目录 |
+| POST | `/strategies/custom/enable` | 启用/停用（启用需 `ack:true`） |
+| POST | `/strategies/custom/validate` | 只校验代码，不写盘 |
+| POST | `/strategies/custom/save` | 校验通过后写盘并重新加载 |
+| DELETE | `/strategies/custom/:file` | 删除策略文件 |
+| GET | `/strategies/custom/template` | 示例源码与开发说明 |
 | GET | `/market/movers?sort=&order=&size=` | 涨跌幅/成交额榜（可降级） |
 | GET | `/accounts`、POST `/accounts` | 模拟盘列表 / 创建（可自动回放） |
 | GET | `/accounts/:id`、DELETE | 账户详情 / 删除 |
@@ -345,7 +352,7 @@ npm test
 | `tests/paper.test.mjs` | 回放初始资金、字段一致性、非交易时段不下单 |
 | `tests/tools.test.mjs` | 工具 schema、策略列表、自选池、日线摘要、回测工具 |
 
-共 129 个用例，全部离线。
+共 133 个用例，全部离线。
 
 手动验证（会联网）：
 
@@ -354,7 +361,60 @@ node tests/manual/probe-market.mjs     # 东财接口解析
 node tests/manual/real-backtest.mjs    # 真实行情端到端回测
 ```
 
-## 9. 排错
+## 10. 自定义策略与 AI 辅助开发
+
+### 文件格式
+
+策略放在 `<数据目录>/agent-workspace/strategies/*.js`，内容是一个**表达式**，求值结果即策略对象；也接受 `module.exports = {...}`：
+
+```js
+({
+  kind: "custom_ma_hold",                 // 必填，唯一 ID（不能与内置重名）
+  name: "均线持有",
+  description: "价格在均线之上就持有",
+  params: [{ key: "window", label: "均线窗口", type: "number", default: 10, min: 3, max: 60, step: 1 }],
+  prepare({ symbols, series, params, api }) { return {}; },   // 可选
+  decide(ctx, prepared, params, state) {                       // 必填
+    // 返回 { secid: weight }，权重会被引擎归一化
+    return {};
+  }
+})
+```
+
+`ctx` 与内置策略完全一致：`date / symbols / params / state / series(secid) / idx(secid) / holdingWeight(secid) / currentWeights()`。
+沙箱内可用 `api`：`sma/ema/rsi/boll/macd/atr/highest/lowest/crossOver/crossUnder/factorValue/clamp/pctChange`。
+
+### 安全模型（重要）
+
+- 自定义策略在 **`node:vm` 独立上下文**中求值：不注入 `require`/`process`/`fs`/`fetch`/`import`/`Buffer`/定时器；
+- 初始化有 **800ms 超时**，代码上限 200KB；
+- **默认关闭**。启用前必须确认风险；关闭状态下只列文件名，不执行任何代码；
+- `decide` 每次调用都被 `safeDecide` 包住：抛异常、返回非法权重都只影响当天的信号，回测不崩，异常会出现在 `warnings` 里；
+- **`vm` 不是硬安全边界**（Node 官方也这么讲）。它挡住的是误用和无意的 `require`，挡不住精心构造的逃逸。这个目录只应放你自己写或你信任的代码。
+
+### 加载与生效
+
+| 动作 | 行为 |
+| --- | --- |
+| 启用 | 扫描目录 → 逐文件校验（vm 求值）→ 注册进策略列表 |
+| 保存 | 先校验，通过才写盘，然后重新扫描 |
+| 关闭 | 清空注册表，回测下拉里不再出现自定义策略 |
+| 服务重启 | 若之前已启用，启动时会自动重新加载 |
+
+API：`GET /strategies/custom`、`POST /strategies/custom/enable`（需 `ack:true`）、`POST /strategies/custom/validate`、`POST /strategies/custom/save`、`DELETE /strategies/custom/:file`、`GET /strategies/custom/template`。
+
+### AI 辅助开发
+
+Agent 侧有两个工具组成闭环：
+
+1. `quant_strategy_spec`：返回开发规范 + 可直接保存的示例源码；
+2. `quant_strategy_validate`：校验代码（或 `strategies/xxx.js` 文件），并临时注册跑一次 120 日小回测，返回成交笔数/收益/回撤，结束后恢复注册表，不污染已启用的策略集。
+
+标准流程：**Agent 用 `write_file` 写策略（走 diff 审批）→ `quant_strategy_validate` 校验 → 用户在工作台「策略」页启用 → 直接在回测页选中它**。
+
+注意：`quant_strategy_validate` 通过只代表"代码能跑通"，不代表策略有效；有效性仍需样本外回测与因子检验。
+
+## 11. 排错
 
 | 现象 | 原因与处理 |
 | --- | --- |

@@ -9,7 +9,7 @@
 import { readBars, listUniverse, getSymbol, addUniverse, countSymbols } from "./db.mjs";
 import { allTradingDays } from "./calendar.mjs";
 import { fetchSnapshot, searchSymbols, normalizeSecid, limitRatioFor } from "./market.mjs";
-import { listStrategyMeta, getStrategyDef, normalizeParams } from "./strategies.mjs";
+import { listStrategyMeta, getStrategyDef, normalizeParams, setCustomStrategies, getCustomStrategies } from "./strategies.mjs";
 import { runBacktest } from "./engine.mjs";
 import { ensureBarsMany, sanitizeBars } from "./sync.mjs";
 import { fetchKline } from "./market.mjs";
@@ -21,6 +21,9 @@ import { screenPool } from "./screen.mjs";
 import { listSignals } from "./signals.mjs";
 import { runOptimization } from "./optimize.mjs";
 import { evaluateFactorFromDb } from "./factor-service.mjs";
+import { validateStrategyCode, strategyDoc, strategyTemplate } from "./custom-strategies.mjs";
+import fs from "node:fs";
+import path from "node:path";
 
 /** 工具定义：与 OpenAI function calling 的格式一致 */
 export const QUANT_TOOL_DEFS = [
@@ -191,16 +194,23 @@ export const QUANT_TOOL_DEFS = [
   {
     type: "function",
     function: {
-      name: "quant_factor_eval",
-      description: "检验一个因子到底有没有预测能力：计算 IC、IR、正 IC 占比、多空分层收益、单调性与头部换手。用于回答“动量因子管用吗”“这个因子值得用吗”。",
+      name: "quant_strategy_spec",
+      description: "获取自定义策略的开发规范与示例代码。写策略前必须先调用，确保返回结构、ctx 字段与限制理解正确。",
+      parameters: { type: "object", properties: {}, required: [] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "quant_strategy_validate",
+      description: "校验自定义策略代码（或已写入 strategies/ 目录的文件），并做一次 120 日小回测。写完后必须调用它确认没有报错，不要声称策略可用却未校验。",
       parameters: {
         type: "object",
         properties: {
-          type: { type: "string", enum: ["momentum", "reversal", "volatility", "ma_distance", "liquidity", "rsi"], description: "因子类型" },
-          window: { type: "number", description: "因子窗口（交易日），默认 60" },
-          horizons: { type: "string", description: "未来收益周期，逗号分隔，默认 5,10,20" },
+          code: { type: "string", description: "策略源码；与 file 二选一" },
+          file: { type: "string", description: "相对 agent-workspace 的路径，例如 strategies/my_ma.js" },
         },
-        required: ["type"],
+        required: [],
       },
     },
   },
@@ -259,7 +269,7 @@ export async function resolveSymbols(input, { limit = 20 } = {}) {
  * 执行一个量化工具。
  * @returns {Promise<{ok:boolean, summary:string, modelText:string}>}
  */
-export async function runQuantTool(name, args, { db }) {
+export async function runQuantTool(name, args, { db, dataRoot } = {}) {
   const a = args || {};
   if (!db) return { ok: false, summary: "量化模块不可用", modelText: "错误：量化数据库尚未初始化。" };
 
@@ -654,6 +664,75 @@ export async function runQuantTool(name, args, { db }) {
       };
     } catch (err) {
       return { ok: false, summary: "因子检验失败", modelText: "错误：" + err.message };
+    }
+  }
+
+  if (name === "quant_strategy_spec") {
+    return {
+      ok: true,
+      summary: "自定义策略开发规范",
+      modelText: strategyDoc() + "\n\n示例源码（可直接保存为 strategies/xxx.js）：\n```js\n" + strategyTemplate() + "\n```",
+    };
+  }
+
+  if (name === "quant_strategy_validate") {
+    let code = String(a.code || "");
+    const file = String(a.file || "").trim();
+    const root = dataRoot || process.env.DEEPSEEK_WEB_DATA || process.cwd();
+    if (!code && file) {
+      const abs = path.isAbsolute(file) ? file : path.join(root, "agent-workspace", file);
+      try {
+        code = fs.readFileSync(abs, "utf8");
+      } catch (err) {
+        return { ok: false, summary: "读不到策略文件", modelText: "错误：读取失败 " + abs + "（" + err.message + "）" };
+      }
+    }
+    if (!code) return { ok: false, summary: "没有代码", modelText: "错误：code 与 file 至少给一个。" };
+
+    const check = validateStrategyCode(code);
+    if (!check.ok) {
+      return {
+        ok: false,
+        summary: "策略校验未通过",
+        modelText: "策略校验失败：\n" + check.errors.map((e) => "- " + e).join("\n") +
+          (check.warnings.length ? "\n提示：\n" + check.warnings.map((w) => "- " + w).join("\n") : ""),
+      };
+    }
+
+    // 快速回测：临时注册，跑完恢复，避免污染已启用的策略集
+    const previous = getCustomStrategies();
+    try {
+      setCustomStrategies(previous.concat([Object.assign({}, check.definition, { file: file || "inline" })]));
+      const symbols = listUniverse(db, DEFAULT_WATCHLIST).map((r) => r.secid).slice(0, 2);
+      const days = allTradingDays(db);
+      if (!symbols.length || days.length < 60) {
+        return {
+          ok: true,
+          summary: "校验通过：" + check.definition.name,
+          modelText: "策略「" + check.definition.name + "」校验通过（没有足够自选标的，跳过快测）。kind=" + check.definition.kind,
+        };
+      }
+      await ensureBarsMany(db, symbols, { years: 3 }).catch(() => {});
+      const to = days[days.length - 1];
+      const from = days[Math.max(0, days.length - 120)];
+      const res = await runBacktest(db, {
+        from, to, symbols,
+        strategy: { kind: check.definition.kind, params: check.definition.params || {} },
+        initialCash: 200000,
+      });
+      const m = res.metrics;
+      return {
+        ok: true,
+        summary: "校验通过：" + check.definition.name + "（成交 " + res.trades.length + " 笔）",
+        modelText: "策略「" + check.definition.name + "」（kind=" + check.definition.kind + "）校验通过。\n" +
+          "快速回测（" + symbols.length + " 只 × " + res.days + " 个交易日）：\n" +
+          "- 成交 " + res.trades.length + " 笔，总收益 " + fmtPct(m.totalReturn) + "，最大回撤 " + fmtPct(-m.maxDrawdown) +
+          "，夏普 " + fmtNum(m.sharpe, 2) + "\n" +
+          (res.warnings && res.warnings.length ? "- 警告：" + res.warnings.join("；") + "\n" : "") +
+          "提示：这只说明代码能跑通，不代表策略有效。建议再做样本外回测与多标的验证。",
+      };
+    } finally {
+      setCustomStrategies(previous);
     }
   }
 

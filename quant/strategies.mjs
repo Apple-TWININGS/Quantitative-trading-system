@@ -411,18 +411,60 @@ export const STRATEGY_DEFS = [buyHold, maCross, rsiReversal, bollBreak, momentum
 
 const byKind = new Map(STRATEGY_DEFS.map((d) => [d.kind, d]));
 
+/* ============================================================
+   自定义策略注册表
+   ------------------------------------------------------------
+   用户的策略文件由 custom-strategies.mjs 在沙箱里加载，这里只负责挂载。
+   默认不加载；只有用户显式启用后才会出现在策略列表里。
+   ============================================================ */
+const customDefs = new Map();
+
+/** 整体替换自定义策略集合（传入已加载好的 definition 数组） */
+export function setCustomStrategies(list) {
+  customDefs.clear();
+  for (const def of list || []) {
+    if (!def || !def.kind) continue;
+    customDefs.set(def.kind, Object.assign({}, def, { custom: true }));
+  }
+}
+
+export function clearCustomStrategies() {
+  customDefs.clear();
+}
+
+export function isCustomStrategy(kind) {
+  return customDefs.has(kind);
+}
+
+export function listCustomStrategyMeta() {
+  return [...customDefs.values()].map((d) => ({
+    kind: d.kind,
+    name: d.name,
+    description: d.description || "",
+    params: Array.isArray(d.params) ? d.params : [],
+    custom: true,
+    file: d.file || null,
+  }));
+}
+
+/** 内部使用：拿到含函数的定义数组（工具做临时注册/恢复时用） */
+export function getCustomStrategies() {
+  return [...customDefs.values()];
+}
+
 export function getStrategyDef(kind) {
-  return byKind.get(kind) || null;
+  return byKind.get(kind) || customDefs.get(kind) || null;
 }
 
 /** 给前端用的元信息（参数、说明），不含函数 */
 export function listStrategyMeta() {
-  return STRATEGY_DEFS.map((d) => ({
+  const builtin = STRATEGY_DEFS.map((d) => ({
     kind: d.kind,
     name: d.name,
     description: d.description,
     params: d.params,
   }));
+  return builtin.concat(listCustomStrategyMeta());
 }
 
 /** 把任意参数对象规整成"合法且可复现"的形式（默认值 + 边界钳制） */

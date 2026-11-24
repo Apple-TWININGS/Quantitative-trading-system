@@ -114,6 +114,13 @@
     feType: "momentum",
     feWindow: 60,
     feHorizons: "5,10,20",
+    // 自定义策略
+    custom: null,
+    customFilename: "my_strategy.js",
+    customCode: "",
+    customMsg: "",
+    customErrors: [],
+    customBusy: false,
     // 回测扩展
     btUniverse: "watchlist",
     btRiskEnabled: false,
@@ -1820,6 +1827,165 @@
 
   /* ---------------- 策略库 ---------------- */
 
+  async function loadCustomStrategies() {
+    try {
+      var res = await api("/strategies/custom");
+      state.custom = res;
+    } catch (err) {
+      state.custom = { enabled: false, items: [], dir: "", error: err.message };
+    }
+  }
+
+  function customHtml() {
+    var c = state.custom;
+    var enabled = !!(c && c.enabled);
+    var items = (c && c.items) || [];
+    var rows = items.map(function (it) {
+      var ok = it.ok === true;
+      var okCell = it.ok === null
+        ? '<span class="q-badge">未执行</span>'
+        : (ok ? '<span class="q-badge q-badge-on">可用</span>' : '<span class="q-badge q-badge-off">校验失败</span>');
+      var meta = it.meta || {};
+      var errs = (it.errors || []).slice(0, 2).map(function (e) { return esc(e); }).join("；");
+      return '<tr><td class="q-code">' + esc(it.basename) + '</td><td>' + okCell + '</td>' +
+        '<td>' + esc(meta.name || "—") + ' <span class="q-muted">' + esc(meta.kind || "") + '</span></td>' +
+        '<td class="q-muted">' + errs + '</td>' +
+        '<td><button class="q-btn q-btn-sm q-btn-ghost" data-cs-del="' + esc(it.basename) + '" type="button">删除</button></td></tr>';
+    }).join("");
+
+    var editor = '' +
+      '<div class="q-form q-custom-editor">' +
+        '<div class="q-form-row">' +
+          '<label class="q-field"><span>文件名</span><input class="q-input" id="qCustomFile" value="' + esc(state.customFilename) + '" placeholder="my_strategy.js"></label>' +
+          '<div class="q-field"><span>快捷操作</span><div class="q-inline-actions">' +
+            '<button class="q-btn q-btn-sm" id="qCustomTemplate" type="button">插入模板</button>' +
+            '<button class="q-btn q-btn-sm" id="qCustomCopyPrompt" type="button">复制 AI 提示词</button>' +
+          '</div></div>' +
+        '</div>' +
+        '<label class="q-field"><span>策略源码</span>' +
+          '<textarea class="q-textarea" id="qCustomCode" rows="14" spellcheck="false" placeholder="// 点「插入模板」或让 Agent 写 strategies/xxx.js">' + esc(state.customCode) + '</textarea></label>' +
+        '<div class="q-inline-actions">' +
+          '<button class="q-btn q-btn-sm" id="qCustomValidate" type="button">仅校验</button>' +
+          '<button class="q-btn q-btn-sm q-btn-primary" id="qCustomSave" type="button">校验并保存</button>' +
+        '</div>' +
+        (state.customMsg ? '<p class="q-hint ' + (state.customErrors.length ? "q-error-text" : "") + '">' + esc(state.customMsg) + '</p>' : "") +
+      '</div>';
+
+    return '<section class="q-panel q-custom">' +
+      '<header class="q-panel-head"><h2>自定义策略</h2>' +
+        '<div class="q-panel-tools">' +
+          '<span class="q-badge ' + (enabled ? "q-badge-on" : "") + '">' + (enabled ? "已启用" : "未启用") + '</span>' +
+          (enabled
+            ? '<button class="q-btn q-btn-sm" id="qCustomDisable" type="button">停用</button>'
+            : '<button class="q-btn q-btn-sm q-btn-primary" id="qCustomEnable" type="button">启用（需确认风险）</button>') +
+        '</div>' +
+      '</header>' +
+      '<p class="q-hint">策略放在 <code>' + esc((c && c.dir) || "agent-workspace/strategies") + '</code>。' +
+        '启用后服务端会在 <strong>vm 沙箱</strong>里执行这些脚本（不提供 require/process/fs/import，初始化 800ms 超时）。' +
+        '<strong>但 vm 不是硬安全边界</strong>，只放你自己信得过的代码；不启用时只列文件名，不执行。</p>' +
+      (items.length
+        ? '<div class="q-table-wrap"><table class="q-table q-table-sm"><thead><tr>' +
+          '<th>文件</th><th>状态</th><th>策略</th><th>错误</th><th></th>' +
+          '</tr></thead><tbody>' + rows + '</tbody></table></div>'
+        : (enabled ? '<p class="q-hint">目录里还没有策略文件。</p>' : "")) +
+      editor +
+      '</section>';
+  }
+
+  async function refreshStrategiesAfterCustomChange() {
+    await loadStrategies().catch(function () {});
+    render();
+  }
+
+  function bindCustom() {
+    var enable = $("#qCustomEnable");
+    if (enable) enable.addEventListener("click", async function () {
+      var ok = window.confirm("启用后会在服务端沙箱里执行 strategies/ 目录下的脚本。\nvm 不是硬安全边界，请只放你自己信任的代码。\n\n确认启用？");
+      if (!ok) return;
+      try {
+        await api("/strategies/custom/enable", { method: "POST", body: JSON.stringify({ enabled: true, ack: true }) });
+        await loadCustomStrategies();
+        toast("已启用自定义策略");
+        await refreshStrategiesAfterCustomChange();
+      } catch (err) { toast(err.message, "error"); }
+    });
+    var disable = $("#qCustomDisable");
+    if (disable) disable.addEventListener("click", async function () {
+      try {
+        await api("/strategies/custom/enable", { method: "POST", body: JSON.stringify({ enabled: false }) });
+        await loadCustomStrategies();
+        toast("已停用自定义策略");
+        await refreshStrategiesAfterCustomChange();
+      } catch (err) { toast(err.message, "error"); }
+    });
+    var tpl = $("#qCustomTemplate");
+    if (tpl) tpl.addEventListener("click", async function () {
+      try {
+        var res = await api("/strategies/custom/template");
+        state.customCode = res.template;
+        state.customMsg = "已插入模板，改完点「校验并保存」。";
+        state.customErrors = [];
+        render();
+      } catch (err) { toast(err.message, "error"); }
+    });
+    var copy = $("#qCustomCopyPrompt");
+    if (copy) copy.addEventListener("click", function () {
+      var prompt = "请帮我写一个自定义量化策略：先调用 quant_strategy_spec 拿到规范和示例，然后用 write_file 把策略写到 strategies/my_strategy.js，" +
+        "最后调用 quant_strategy_validate 校验并做一次快测。策略要求：";
+      var done = function () { toast("提示词已复制，去对话里粘贴并补充策略想法"); };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(prompt).then(done).catch(function () { toast("复制失败，请手动复制", "error"); });
+      } else {
+        toast("当前环境不支持剪贴板，请手动复制", "error");
+      }
+    });
+    var validate = $("#qCustomValidate");
+    if (validate) validate.addEventListener("click", async function () {
+      var code = $("#qCustomCode").value;
+      if (!code.trim()) { toast("先写点代码或插入模板", "error"); return; }
+      state.customCode = code;
+      try {
+        var res = await api("/strategies/custom/validate", { method: "POST", body: JSON.stringify({ code: code }) });
+        state.customErrors = res.errors || [];
+        state.customMsg = res.valid
+          ? ("校验通过：" + (res.meta ? res.meta.name + "（" + res.meta.kind + "）" : ""))
+          : ("校验失败：" + state.customErrors.join("；"));
+        render();
+      } catch (err) { toast(err.message, "error"); }
+    });
+    var save = $("#qCustomSave");
+    if (save) save.addEventListener("click", async function () {
+      state.customFilename = $("#qCustomFile").value.trim() || "my_strategy.js";
+      state.customCode = $("#qCustomCode").value;
+      try {
+        var res = await api("/strategies/custom/save", {
+          method: "POST",
+          body: JSON.stringify({ filename: state.customFilename, code: state.customCode }),
+        });
+        state.customErrors = [];
+        state.customMsg = "已保存并加载：" + res.saved;
+        state.custom = res;
+        toast("策略已保存");
+        await refreshStrategiesAfterCustomChange();
+      } catch (err) {
+        state.customErrors = [err.message];
+        state.customMsg = "保存失败：" + err.message;
+        render();
+      }
+    });
+    $$("[data-cs-del]").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        if (!window.confirm("删除 " + btn.getAttribute("data-cs-del") + "？")) return;
+        try {
+          await api("/strategies/custom/" + encodeURIComponent(btn.getAttribute("data-cs-del")), { method: "DELETE" });
+          await loadCustomStrategies();
+          toast("已删除");
+          await refreshStrategiesAfterCustomChange();
+        } catch (err) { toast(err.message, "error"); }
+      });
+    });
+  }
+
   function strategyHtml() {
     var cards = state.strategies.map(function (s) {
       var saved = state.saved.filter(function (x) { return x.kind === s.kind; });
@@ -1837,7 +2003,7 @@
         '</section>';
     }).join("");
 
-    return '' +
+    return customHtml() +
       '<section class="q-panel">' +
         '<header class="q-panel-head"><h2>策略说明</h2></header>' +
         '<div class="q-strategy-grid">' + cards + '</div>' +
@@ -1863,6 +2029,10 @@
   }
 
   function bindStrategy() {
+    bindCustom();
+    if (state.custom === null) {
+      loadCustomStrategies().then(function () { render(); }).catch(function () {});
+    }
     var kindSel = $("#qStgKind");
     if (kindSel) {
       kindSel.addEventListener("change", function () {

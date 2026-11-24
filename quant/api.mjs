@@ -10,8 +10,9 @@ import {
   listSymbols, countSymbols, getSymbol, upsertSymbols,
   listUniverse, listUniverseNames, addUniverse, removeUniverse,
   listStrategies, getStrategy, saveStrategy, deleteStrategy,
-  readBars, barRange, nowIso, jsonParse, todayStr,
+  readBars, barRange, nowIso, jsonParse, todayStr, getMeta, setMeta,
 } from "./db.mjs";
+import fs from "node:fs";
 import { allTradingDays, marketClock, ensureCalendar } from "./calendar.mjs";
 import {
   startSymbolSync, startBarSync, getJob, listJobs, ensureBarsMany,
@@ -27,6 +28,8 @@ import { screenPool } from "./screen.mjs";
 import { generateSignals, listSignals, latestReport, startSignalScheduler } from "./signals.mjs";
 import { startOptimization, OBJECTIVES } from "./optimize.mjs";
 import { evaluateFactorFromDb, defaultSecids } from "./factor-service.mjs";
+import { scanStrategyDir, validateStrategyCode, strategyTemplate, strategyDoc } from "./custom-strategies.mjs";
+import { setCustomStrategies, clearCustomStrategies, listCustomStrategyMeta } from "./strategies.mjs";
 import {
   listAccounts, createAccount, accountDetail, setAccountStatus, deleteAccount,
   tickAccount, replayAccount, computeWeights, startScheduler, getAccount,
@@ -99,6 +102,48 @@ const KLINE_CACHE_TTL = 30 * 1000;
 export function createQuantApi({ db, dataRoot }) {
   const klineCache = new Map();
   const reportsDir = path.join(dataRoot, "agent-workspace", "reports");
+  const strategyDir = path.join(dataRoot, "agent-workspace", "strategies");
+
+  function customEnabled() {
+    return getMeta(db, "custom_strategies_enabled") === "1";
+  }
+
+  function publicItem(it) {
+    return {
+      file: it.file,
+      basename: it.basename,
+      ok: it.ok,
+      errors: it.errors || [],
+      warnings: it.warnings || [],
+      meta: it.meta || null,
+      mtimeMs: it.mtimeMs || null,
+    };
+  }
+
+  /**
+   * 扫描策略目录。
+   * 注意：只有启用后才会真正执行策略代码（vm 里求值），关闭时只列文件名。
+   */
+  function customStatus() {
+    const enabled = customEnabled();
+    let items = [];
+    if (enabled) {
+      const raw = scanStrategyDir(strategyDir);
+      items = raw.map(publicItem);
+      const defs = raw.filter((i) => i.ok).map((i) => Object.assign({}, i.definition, { file: i.basename }));
+      setCustomStrategies(defs);
+    } else {
+      clearCustomStrategies();
+      try {
+        items = fs.readdirSync(strategyDir)
+          .filter((f) => f.endsWith(".js"))
+          .map((f) => ({ file: path.join(strategyDir, f), basename: f, ok: null, errors: [], warnings: [], meta: null }));
+      } catch {
+        items = [];
+      }
+    }
+    return { enabled, dir: strategyDir, items, active: listCustomStrategyMeta() };
+  }
 
   /* ---------- 后端就绪状态 ---------- */
 
@@ -224,6 +269,11 @@ export function createQuantApi({ db, dataRoot }) {
           pool: { name: POOL_NAME, size: listUniverse(db, POOL_NAME).length },
           riskRules: riskRules(),
           riskDefaults: DEFAULT_RISK,
+          customStrategies: {
+            enabled: customEnabled(),
+            count: listCustomStrategyMeta().length,
+            dir: strategyDir,
+          },
         });
       }
 
@@ -398,6 +448,56 @@ export function createQuantApi({ db, dataRoot }) {
           notes: String(body.notes || "").slice(0, 2000),
         });
         return send(res, 200, { ok: true, strategy: saved });
+      }
+
+      /* ----- 自定义策略 ----- */
+      if (req.method === "GET" && p === "/strategies/custom") {
+        return send(res, 200, { ok: true, ...customStatus() });
+      }
+
+      if (req.method === "GET" && p === "/strategies/custom/template") {
+        return send(res, 200, { ok: true, template: strategyTemplate(), doc: strategyDoc() });
+      }
+
+      if (req.method === "POST" && p === "/strategies/custom/enable") {
+        const body = await readBody(req);
+        const enabled = !!body.enabled;
+        if (enabled && !body.ack) {
+          return fail(res, 400, "启用自定义策略会执行 strategies/ 目录里的脚本，需要先确认风险（ack=true）。");
+        }
+        setMeta(db, "custom_strategies_enabled", enabled ? "1" : "0");
+        return send(res, 200, { ok: true, ...customStatus() });
+      }
+
+      if (req.method === "POST" && p === "/strategies/custom/validate") {
+        const body = await readBody(req);
+        const check = validateStrategyCode(String(body.code || ""));
+        return send(res, 200, {
+          ok: true, valid: check.ok, errors: check.errors, warnings: check.warnings, meta: check.meta || null,
+        });
+      }
+
+      if (req.method === "POST" && p === "/strategies/custom/save") {
+        const body = await readBody(req);
+        const name = String(body.filename || "").trim();
+        if (!/^[a-zA-Z0-9_-]{1,40}\.js$/.test(name)) {
+          return fail(res, 400, "文件名只能由字母、数字、下划线、中划线组成，并以 .js 结尾。");
+        }
+        const check = validateStrategyCode(String(body.code || ""));
+        if (!check.ok) return send(res, 400, { ok: false, errors: check.errors, warnings: check.warnings });
+        fs.mkdirSync(strategyDir, { recursive: true });
+        fs.writeFileSync(path.join(strategyDir, name), String(body.code), "utf8");
+        return send(res, 200, { ok: true, saved: name, ...customStatus() });
+      }
+
+      const customFileMatch = p.match(/^\/strategies\/custom\/([a-zA-Z0-9_-]{1,40}\.js)$/);
+      if (customFileMatch && req.method === "DELETE") {
+        try {
+          fs.rmSync(path.join(strategyDir, customFileMatch[1]), { force: true });
+        } catch (err) {
+          return fail(res, 500, "删除失败：" + err.message);
+        }
+        return send(res, 200, { ok: true, ...customStatus() });
       }
 
       const stgMatch = p.match(/^\/strategies\/([^/]+)$/);
@@ -731,6 +831,17 @@ export async function initQuant({ db, dataRoot, log = console.log }) {
     }
   } catch (err) {
     log("[quant] 股票列表同步失败：" + err.message);
+  }
+  // 自定义策略：只在用户显式启用后才会执行策略代码
+  try {
+    if (getMeta(db, "custom_strategies_enabled") === "1") {
+      const raw = scanStrategyDir(path.join(root, "agent-workspace", "strategies"));
+      const okList = raw.filter((i) => i.ok);
+      setCustomStrategies(okList.map((i) => Object.assign({}, i.definition, { file: i.basename })));
+      log("[quant] 已加载 " + okList.length + " 个自定义策略" + (raw.length - okList.length ? "（" + (raw.length - okList.length) + " 个有错误）" : ""));
+    }
+  } catch (err) {
+    log("[quant] 自定义策略加载失败：" + err.message);
   }
   // 收盘后自动生成因子信号（只在交易日 15:05 之后触发一次）
   try {

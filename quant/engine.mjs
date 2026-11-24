@@ -15,6 +15,7 @@ import { getStrategyDef, normalizeParams } from "./strategies.mjs";
 import { computeMetrics, drawdownSeries } from "./metrics.mjs";
 import { limitRatioFor } from "./market.mjs";
 import { applyRisk } from "./risk.mjs";
+import { safeDecide } from "./custom-strategies.mjs";
 
 export const DEFAULT_FEES = {
   commission: 0.00025, // 万 2.5
@@ -122,7 +123,14 @@ export async function runBacktest(db, config = {}) {
   }
 
   // ---- 策略预计算 ----
-  const prepared = def.prepare({ symbols: usable, series: seriesMap, params }) || {};
+  let prepared = {};
+  try {
+    prepared = typeof def.prepare === "function"
+      ? (def.prepare({ symbols: usable, series: seriesMap, params }) || {})
+      : {};
+  } catch (err) {
+    throw new Error("策略 prepare 执行失败：" + (err && err.message ? err.message : err));
+  }
   const strategyState = {};
 
   // ---- 组合状态 ----
@@ -132,6 +140,7 @@ export async function runBacktest(db, config = {}) {
   let peakEquity = initialCash;
   const riskCounts = {};
   const riskExposure = [];
+  const strategyErrors = [];
   const industryMap = {};
   for (const [secid, meta] of Object.entries(metaMap)) {
     industryMap[secid] = meta.industry || "未分类";
@@ -314,7 +323,18 @@ export async function runBacktest(db, config = {}) {
       holdingWeight,
     };
 
-    let target = def.decide(ctx, prepared, params, strategyState) || {};
+    let target = {};
+    if (def.custom) {
+      // 自定义策略：任何异常都只影响当天信号，不能让整个回测崩掉
+      const res = safeDecide(def, ctx, prepared, params, strategyState);
+      target = res.weights || {};
+      if (res.error) {
+        strategyErrors.push(res.error);
+        if (strategyErrors.length > 5) strategyErrors.length = 5;
+      }
+    } else {
+      target = def.decide(ctx, prepared, params, strategyState) || {};
+    }
 
     // 参数化风控：止损 / 最大持仓数
     let weights = {};
@@ -413,6 +433,8 @@ export async function runBacktest(db, config = {}) {
   }
 
   /* ---------------- 汇总 ---------------- */
+
+  for (const e of strategyErrors) warnings.push("自定义策略运行异常：" + e);
 
   const lastEquity = equity[equity.length - 1].equity;
   const benchCurve = benchSeries
