@@ -86,6 +86,25 @@
     job: null,
     initError: "",
     addQuery: "",
+    // 多因子选股
+    screenRows: [],
+    screenUniverse: 0,
+    screenMeta: null,
+    screenIndustry: "",
+    screenLookback: 60,
+    screenTopN: 20,
+    screenBusy: false,
+    screenSyncedAt: null,
+    // 回测扩展
+    btUniverse: "watchlist",
+    btRiskEnabled: false,
+    btRisk: null,
+    riskRules: [],
+    riskDefaults: null,
+    pooling: false,
+    attribution: null,
+    attributionLoading: false,
+    attributionError: "",
   };
 
   function setBusy(v) { state.busy = !!v; }
@@ -119,6 +138,7 @@
         '</div>' +
         '<nav class="q-nav">' +
           navItem("market", "行情", "i-activity") +
+          navItem("screen", "选股", "i-search") +
           navItem("backtest", "回测", "i-flask") +
           navItem("paper", "模拟盘", "i-wallet") +
           navItem("strategy", "策略", "i-code") +
@@ -336,7 +356,8 @@
 
   var TITLES = {
     market: ["行情", "自选池实时行情 · 日线与指标"],
-    backtest: ["策略回测", "A股规则撮合：T+1 · 涨跌停 · 停牌 · 费用 · 滑点"],
+    screen: ["多因子选股", "动量 + 低波动 + 均线偏离，截面打分排序"],
+    backtest: ["策略回测", "A股规则撮合：T+1 · 涨跌停 · 停牌 · 费用 · 滑点 · 组合风控"],
     paper: ["模拟盘", "实时行情驱动的虚拟账户，交易时段自动撮合"],
     strategy: ["策略库", "内置策略参数化配置，可保存复用"],
   };
@@ -360,6 +381,7 @@
       return;
     }
     if (state.view === "market") { body.innerHTML = marketHtml(); bindMarket(); }
+    else if (state.view === "screen") { body.innerHTML = screenHtml(); bindScreen(); }
     else if (state.view === "backtest") { body.innerHTML = backtestHtml(); bindBacktest(); }
     else if (state.view === "paper") { body.innerHTML = paperHtml(); bindPaper(); }
     else { body.innerHTML = strategyHtml(); bindStrategy(); }
@@ -592,6 +614,155 @@
     return out;
   }
 
+  /* ---------------- 多因子选股页 ---------------- */
+
+  function pctOrDash(v, digits) {
+    if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+    return (Number(v) >= 0 ? "+" : "") + (Number(v) * 100).toFixed(digits === undefined ? 2 : digits) + "%";
+  }
+
+  function scoreClass(v) {
+    var n = Number(v);
+    if (!Number.isFinite(n)) return "";
+    return n > 0.5 ? "q-up" : n < -0.5 ? "q-down" : "";
+  }
+
+  function screenHtml() {
+    var rows = state.screenRows.map(function (r, i) {
+      return '<tr class="q-row">' +
+        '<td class="q-rank">' + (i + 1) + '</td>' +
+        '<td class="q-name">' + esc(r.name || "—") + ' <span class="q-code">' + esc(r.code) + '</span></td>' +
+        '<td class="q-muted">' + esc(r.industry || "—") + '</td>' +
+        '<td class="q-num ' + scoreClass(r.score) + '"><strong>' + num(r.score, 2) + '</strong></td>' +
+        '<td class="q-num ' + signedClass(r.momentum) + '">' + pctOrDash(r.momentum) + '</td>' +
+        '<td class="q-num">' + pctOrDash(r.volatility) + '</td>' +
+        '<td class="q-num ' + signedClass(r.maDistance) + '">' + pctOrDash(r.maDistance) + '</td>' +
+        '<td class="q-num">' + num(r.close) + '</td>' +
+        '<td class="q-row-actions">' +
+          '<button class="q-btn q-btn-sm q-btn-ghost" data-add="' + esc(r.secid) + '" type="button">加自选</button>' +
+          '<button class="q-btn q-btn-sm" data-bt="' + esc(r.secid) + '" type="button">回测</button>' +
+        '</td>' +
+        '</tr>';
+    }).join("");
+
+    var emptyText = state.screenBusy
+      ? "正在计算…"
+      : (state.screenMeta && state.screenMeta.insufficient
+        ? "选股池行情还没同步，点右上角「同步池行情」"
+        : "还没有打分结果，点「重新打分」");
+
+    return '' +
+      '<section class="q-panel">' +
+        '<header class="q-panel-head"><h2>多因子打分</h2>' +
+          '<div class="q-panel-tools">' +
+            '<input class="q-input q-input-sm" id="qScreenIndustry" placeholder="行业筛选，如 银行" value="' + esc(state.screenIndustry) + '">' +
+            '<label class="q-inline-field">回看<input class="q-input q-input-sm q-input-num" id="qScreenLookback" type="number" value="' + state.screenLookback + '" min="5" max="250" step="5"></label>' +
+            '<label class="q-inline-field">TopN<input class="q-input q-input-sm q-input-num" id="qScreenTopN" type="number" value="' + state.screenTopN + '" min="1" max="50" step="5"></label>' +
+            '<button class="q-btn q-btn-sm" id="qScreenRun" type="button">' + (state.screenBusy ? "计算中…" : "重新打分") + '</button>' +
+            '<button class="q-btn q-btn-sm q-btn-primary" id="qScreenSync" type="button"' + (state.pooling ? " disabled" : "") + '>' +
+              (state.pooling ? "同步中…" : "同步池行情") + '</button>' +
+          '</div>' +
+        '</header>' +
+        '<p class="q-hint">得分 = zscore(动量) + 0.5×zscore(低波动) + 0.5×zscore(均线偏离)，截面标准化后加权。' +
+          '池内 <strong>' + (state.screenUniverse || 0) + '</strong> 只有足够行情' +
+          (state.screenMeta && state.screenMeta.skipped ? '，跳过 ' + state.screenMeta.skipped + ' 只数据不足' : '') +
+          (state.screenSyncedAt ? '　池更新于 ' + esc(String(state.screenSyncedAt).replace("T", " ")) : '') +
+        '</p>' +
+        '<div class="q-table-wrap"><table class="q-table q-table-hover"><thead><tr>' +
+          '<th class="q-rank">#</th><th>名称</th><th>行业</th><th class="q-num">得分</th>' +
+          '<th class="q-num">动量</th><th class="q-num">年化波动</th><th class="q-num">均线偏离</th><th class="q-num">现价</th><th></th>' +
+        '</tr></thead><tbody>' +
+        (rows || '<tr><td colspan="9" class="q-empty-cell">' + esc(emptyText) + '</td></tr>') +
+        '</tbody></table></div>' +
+      '</section>';
+  }
+
+  async function loadScreen() {
+    state.screenBusy = true;
+    render();
+    try {
+      var qs = "?topN=" + state.screenTopN + "&lookback=" + state.screenLookback +
+        (state.screenIndustry ? "&industry=" + encodeURIComponent(state.screenIndustry) : "");
+      var res = await api("/pool/screen" + qs);
+      state.screenRows = res.rows || [];
+      state.screenUniverse = res.universe || 0;
+      state.screenMeta = res;
+      state.screenSyncedAt = res.syncedAt || null;
+    } catch (err) {
+      toast(err.message, "error");
+      state.screenRows = [];
+    } finally {
+      state.screenBusy = false;
+      render();
+    }
+  }
+
+  async function syncPoolQuotes() {
+    if (state.pooling) return;
+    state.pooling = true;
+    render();
+    try {
+      var pool = await api("/pool");
+      if (!pool.size) {
+        var synced = await api("/pool/sync", { method: "POST", body: "{}" });
+        toast("选股池已建立：" + synced.size + " 只");
+      }
+      var members = (await api("/pool")).members.map(function (m) { return m.secid; });
+      if (!members.length) throw new Error("选股池为空");
+      var job = await api("/sync", { method: "POST", body: JSON.stringify({ secids: members, years: 2 }) });
+      await pollJobQuiet(job.job);
+      toast("池行情已同步");
+      await loadScreen();
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      state.pooling = false;
+      render();
+    }
+  }
+
+  /** 轮询任务但不整页重绘（避免打断用户操作） */
+  async function pollJobQuiet(jobId) {
+    for (var i = 0; i < 600; i += 1) {
+      var res = await api("/jobs/" + jobId);
+      if (res.job.status !== "running") return res.job;
+      await new Promise(function (r) { setTimeout(r, 800); });
+    }
+    return null;
+  }
+
+  function bindScreen() {
+    var run = $("#qScreenRun");
+    if (run) run.addEventListener("click", function () {
+      state.screenLookback = Number($("#qScreenLookback").value) || 60;
+      state.screenTopN = Number($("#qScreenTopN").value) || 20;
+      state.screenIndustry = $("#qScreenIndustry").value.trim();
+      loadScreen();
+    });
+    var sync = $("#qScreenSync");
+    if (sync) sync.addEventListener("click", syncPoolQuotes);
+    $$("[data-add]").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        try {
+          await api("/watchlist", { method: "POST", body: JSON.stringify({ name: state.watchlist.name, action: "add", secids: [btn.getAttribute("data-add")] }) });
+          toast("已加入自选池");
+        } catch (err) { toast(err.message, "error"); }
+      });
+    });
+    $$("[data-bt]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.backtestSymbols = [btn.getAttribute("data-bt")];
+        state.btUniverse = "watchlist";
+        state.view = "backtest";
+        render();
+      });
+    });
+    if (!state.screenRows.length && !state.screenBusy && !state.screenTried) {
+      state.screenTried = true;
+      loadScreen();
+    }
+  }
+
   /* ---------------- 回测页 ---------------- */
 
   function paramFields(kind, params) {
@@ -673,16 +844,18 @@
       result = '' +
         '<section class="q-panel q-result">' +
           '<header class="q-panel-head"><h2>' + esc(bt.strategy.name || bt.strategy.kind) + ' · ' +
-            esc(formatSymbols(bt.config.symbols)) + '</h2>' +
+            esc(formatSymbols(bt.config.symbols, bt.symbolNames)) + '</h2>' +
             '<span class="q-muted">' + esc(bt.config.from) + ' ~ ' + esc(bt.config.to) + '　' + bt.equity.length + ' 个交易日</span>' +
           '</header>' +
           (warn ? '<ul class="q-warnings">' + warn + '</ul>' : "") +
           '<div class="q-metrics">' + cards + '</div>' +
+          riskSummaryHtml(bt) +
           '<div class="q-chart-stack">' +
             '<div class="q-chart-block"><h3>净值曲线（红：策略　灰：沪深300）</h3><div class="q-chart-box q-chart-sm"><canvas id="qEquity"></canvas></div></div>' +
             '<div class="q-chart-block"><h3>回撤</h3><div class="q-chart-box q-chart-xs"><canvas id="qDrawdown"></canvas></div></div>' +
             '<div class="q-chart-block"><h3>月度收益</h3><div class="q-chart-box q-chart-sm"><canvas id="qMonthly"></canvas></div></div>' +
           '</div>' +
+          attributionHtml() +
           '<details class="q-details"><summary>成交明细（' + bt.trades.length + ' 笔）</summary>' +
             '<div class="q-table-wrap"><table class="q-table q-table-sm"><thead><tr>' +
             '<th>日期</th><th>代码</th><th>方向</th><th class="q-num">数量</th><th class="q-num">价格</th>' +
@@ -709,7 +882,15 @@
             '<label class="q-field"><span>策略</span><select class="q-input" id="qBtStrategy">' +
               strategyOptions(state.strategyKind) + '</select></label>' +
             '<div class="q-params" id="qBtParams">' + paramFields(state.strategyKind, state.strategyParams) + '</div>' +
-            '<div class="q-field"><span>标的</span><div class="q-checks" id="qBtSymbols">' + symbolChecklist() + '</div></div>' +
+            '<div class="q-field"><span>标的范围</span>' +
+              '<div class="q-seg q-seg-wide" id="qBtUniverse">' +
+                '<button type="button" data-universe="watchlist" class="' + (state.btUniverse === "watchlist" ? "is-active" : "") + '">自选池（' + state.watchlist.members.length + '）</button>' +
+                '<button type="button" data-universe="pool" class="' + (state.btUniverse === "pool" ? "is-active" : "") + '">全市场池（' + ((state.status && state.status.pool && state.status.pool.size) || 0) + '）</button>' +
+              '</div>' +
+            '</div>' +
+            (state.btUniverse === "pool"
+              ? '<p class="q-hint">使用内置选股池的全部标的（约 130 只，覆盖 58 个行业）。首次回测会自动补齐行情，可能需要几十秒。</p>'
+              : '<div class="q-field"><span>标的</span><div class="q-checks" id="qBtSymbols">' + symbolChecklist() + '</div></div>') +
             '<div class="q-form-row">' +
               '<label class="q-field"><span>开始</span><input class="q-input" type="date" id="qBtFrom" value="' + esc(state.btFrom || defaultFrom()) + '"></label>' +
               '<label class="q-field"><span>结束</span><input class="q-input" type="date" id="qBtTo" value="' + esc(state.btTo || "") + '"></label>' +
@@ -728,6 +909,11 @@
                 benchOptions(state.btBench) +
               '</select></label>' +
             '</div>' +
+            '<details class="q-risk" ' + (state.btRiskEnabled ? "open" : "") + '>' +
+              '<summary><label class="q-check q-check-inline"><input type="checkbox" id="qRiskEnable"' + (state.btRiskEnabled ? " checked" : "") + '><span>启用组合风控</span></label></summary>' +
+              '<div class="q-params q-params-3" id="qRiskParams">' + riskFieldsHtml() + '</div>' +
+              '<p class="q-hint">风控只做减法：压单票/行业集中度、降杠杆，不会放大仓位。回撤熔断触发后敞口降到设定比例。</p>' +
+            '</details>' +
             '<button class="q-btn q-btn-primary q-btn-block" id="qBtRun" type="button"' + (state.busy ? " disabled" : "") + '>' +
               '<svg><use href="#i-play"/></svg>' + (state.busy ? "回测中…" : "运行回测") + '</button>' +
             '<p class="q-hint">收盘出信号、次日开盘成交；佣金万 2.5（最低 5 元）、印花税 0.05%、过户费 0.001%。</p>' +
@@ -743,13 +929,15 @@
       '</section>';
   }
 
-  function formatSymbols(list) {
+  function formatSymbols(list, names) {
     if (!list) return "";
-    var names = list.map(function (secid) {
+    var map = names || {};
+    var labels = list.map(function (secid) {
+      if (map[secid]) return map[secid];
       var info = state.watchlist.members.filter(function (m) { return m.secid === secid; })[0];
       return (info && info.name) ? info.name : secid.split(".")[1];
     });
-    return names.slice(0, 4).join("、") + (names.length > 4 ? " 等 " + names.length + " 只" : "");
+    return labels.slice(0, 4).join("、") + (labels.length > 4 ? " 等 " + labels.length + " 只" : "");
   }
 
   /** 把历史回测的结果同步回表单，避免"结果是一套参数、表单是另一套"的割裂感 */
@@ -772,9 +960,176 @@
     if (cfg.slippage !== undefined) state.btSlip = cfg.slippage;
     if (cfg.rebalanceBand !== undefined) state.btBand = cfg.rebalanceBand;
     if (cfg.benchSecid) state.btBench = cfg.benchSecid;
+    if (cfg.universe === "pool") state.btUniverse = "pool";
+    if (cfg.risk && typeof cfg.risk === "object") {
+      state.btRiskEnabled = true;
+      state.btRisk = Object.assign({}, cfg.risk);
+    }
+  }
+
+  var RISK_FIELDS = [
+    { key: "maxWeight", label: "单票上限", def: 0.2, step: 0.05, min: 0.01, max: 1 },
+    { key: "maxPositions", label: "最大持仓数", def: 10, step: 1, min: 1, max: 30 },
+    { key: "industryCap", label: "单行业上限", def: 0.4, step: 0.05, min: 0.05, max: 1 },
+    { key: "targetVol", label: "目标波动(0=关)", def: 0, step: 0.05, min: 0, max: 1 },
+    { key: "corrCap", label: "相关性上限(0=关)", def: 0, step: 0.05, min: 0, max: 1 },
+    { key: "maxDrawdown", label: "回撤熔断(0=关)", def: 0, step: 0.05, min: 0, max: 1 },
+  ];
+
+  function riskFieldsHtml() {
+    var cfg = state.btRisk || {};
+    return RISK_FIELDS.map(function (f) {
+      var v = cfg[f.key] === undefined ? f.def : cfg[f.key];
+      return '<label class="q-field"><span>' + esc(f.label) + '</span>' +
+        '<input class="q-input" type="number" data-risk="' + f.key + '" value="' + esc(v) + '"' +
+        ' min="' + f.min + '" max="' + f.max + '" step="' + f.step + '"></label>';
+    }).join("");
+  }
+
+  function readRiskFromForm() {
+    if (!$("#qRiskEnable") || !$("#qRiskEnable").checked) return null;
+    var risk = { volLookback: 20, drawdownScale: 0.5 };
+    $$("#qRiskParams input[data-risk]").forEach(function (i) {
+      var v = Number(i.value);
+      if (Number.isFinite(v)) risk[i.getAttribute("data-risk")] = v;
+    });
+    if (!(risk.maxPositions > 0)) risk.maxPositions = 10;
+    return risk;
+  }
+
+  var RISK_LABELS = {
+    maxPositions: "持仓数超限",
+    maxWeight: "单票超限",
+    industryCap: "行业超限",
+    targetVol: "波动率缩放",
+    corrCap: "高相关剔除",
+    drawdownBreaker: "回撤熔断",
+  };
+
+  function riskSummaryHtml(bt) {
+    if (!bt.risk) return "";
+    var counts = bt.risk.counts || {};
+    var chips = Object.keys(counts).filter(function (k) { return counts[k] > 0; })
+      .map(function (k) { return '<span class="q-chip">' + esc(RISK_LABELS[k] || k) + ' ×' + counts[k] + '</span>'; })
+      .join("");
+    return '<div class="q-risk-summary">' +
+      '<div class="q-risk-head"><strong>组合风控已启用</strong>' +
+      '<span class="q-muted">平均敞口 ' + pct(bt.risk.avgExposure, 1) + ' · 最大敞口 ' + pct(bt.risk.maxExposure, 1) +
+      ' · 平均持仓 ' + num(bt.risk.avgPositions, 1) + ' 只</span></div>' +
+      (chips ? '<div class="q-risk-chips">' + chips + '</div>' : '<p class="q-hint">本区间风控未触发调整。</p>') +
+      '</div>';
+  }
+
+  function attributionHtml() {
+    var a = state.attribution;
+    if (state.attributionLoading) {
+      return '<div class="q-panel q-attr-cta"><strong>归因计算中…</strong></div>';
+    }
+    if (state.attributionError) {
+      return '<div class="q-panel q-attr-cta"><strong>归因失败</strong><p class="q-hint">' + esc(state.attributionError) + '</p></div>';
+    }
+    if (!a) {
+      return '<div class="q-panel q-attr-cta"><div><strong>策略归因</strong>' +
+        '<p class="q-hint">拆解收益来源：哪些标的贡献、成本吃掉多少、不同行情环境表现如何。</p></div>' +
+        '<button class="q-btn q-btn-primary" id="qAttrRun" type="button">运行归因</button></div>';
+    }
+    var s = a.summary || {};
+    var cards = [
+      ["已实现盈亏", money(s.realizedPnl), signedClass(s.realizedPnl)],
+      ["成本占比", pct(s.costRatio), "q-down"],
+      ["平均仓位", pct((a.exposure || {}).avgWeight), ""],
+      ["平均持股", num((a.byTrade || {}).avgHoldDays, 1) + " 天", ""],
+    ].map(function (c) {
+      return '<div class="q-metric"><span>' + c[0] + '</span><strong class="' + c[2] + '">' + c[1] + '</strong></div>';
+    }).join("");
+
+    var maxAbs = (a.bySymbol || []).reduce(function (m, x) { return Math.max(m, Math.abs(x.realizedPnl)); }, 0) || 1;
+    var symRows = (a.bySymbol || []).slice(0, 10).map(function (x) {
+      var w = Math.max(2, Math.round((Math.abs(x.realizedPnl) / maxAbs) * 100));
+      return '<tr><td class="q-code">' + esc(x.secid.split(".")[1]) + '</td>' +
+        '<td class="q-num ' + signedClass(x.realizedPnl) + '">' + money(x.realizedPnl) + '</td>' +
+        '<td class="q-num q-muted">' + pct(x.share) + '</td>' +
+        '<td class="q-num q-muted">' + pct(x.winRate, 0) + '</td>' +
+        '<td class="q-num q-muted">' + num(x.avgHoldDays, 0) + ' 天</td>' +
+        '<td class="q-bar-cell"><i class="q-bar ' + (x.realizedPnl >= 0 ? "q-bar-up" : "q-bar-down") + '" style="width:' + w + '%"></i></td></tr>';
+    }).join("");
+
+    function regimeRow(label, r) {
+      if (!r) return "";
+      return '<tr><td>' + label + '</td><td class="q-num">' + (r.days || 0) + '</td>' +
+        '<td class="q-num ' + signedClass(r.ret) + '">' + pct(r.ret) + '</td>' +
+        '<td class="q-num q-muted">' + pct(r.winRate, 0) + '</td></tr>';
+    }
+    var months = (a.byMonth || []).slice().sort(function (x, y) { return y.ret - x.ret; });
+    var best = months[0];
+    var worst = months[months.length - 1];
+    var notes = (a.notes || []).map(function (n) { return '<li>' + esc(n) + '</li>'; }).join("");
+
+    return '<section class="q-panel q-attr">' +
+      '<header class="q-panel-head"><h2>策略归因</h2><span class="q-muted">' +
+        (best ? '最佳 ' + esc(best.month) + ' ' + pct(best.ret) + '　最差 ' + esc(worst.month) + ' ' + pct(worst.ret) : '') +
+      '</span></header>' +
+      '<div class="q-metrics">' + cards + '</div>' +
+      '<div class="q-two-col">' +
+        '<div class="q-chart-block"><h3>标的贡献 Top 10</h3>' +
+          '<div class="q-table-wrap"><table class="q-table q-table-sm"><thead><tr>' +
+          '<th>代码</th><th class="q-num">已实现盈亏</th><th class="q-num">贡献占比</th><th class="q-num">胜率</th><th class="q-num">持股</th><th></th>' +
+          '</tr></thead><tbody>' + (symRows || '<tr><td colspan="6" class="q-empty-cell">没有平仓交易</td></tr>') + '</tbody></table></div>' +
+        '</div>' +
+        '<div class="q-chart-block"><h3>行情环境</h3>' +
+          '<div class="q-table-wrap"><table class="q-table q-table-sm"><thead><tr>' +
+          '<th>环境</th><th class="q-num">天数</th><th class="q-num">累计收益</th><th class="q-num">胜率</th>' +
+          '</tr></thead><tbody>' +
+          regimeRow("上涨日", a.byRegime && a.byRegime.up) +
+          regimeRow("下跌日", a.byRegime && a.byRegime.down) +
+          regimeRow("震荡/缺失", a.byRegime && a.byRegime.flat) +
+          '</tbody></table></div>' +
+          '<p class="q-hint">在场时间 ' + pct((a.exposure || {}).timeInMarket) + '，平均持仓 ' +
+            num((a.exposure || {}).avgPositions, 1) + ' 只，成本合计 ' +
+            money(((a.cost || {}).total) || 0) + ' 元。</p>' +
+        '</div>' +
+      '</div>' +
+      (notes ? '<ul class="q-notes">' + notes + '</ul>' : "") +
+      '</section>';
+  }
+
+  async function loadAttribution(id) {
+    if (!id) {
+      state.attributionError = "这条回测还没有持久化记录，无法归因。";
+      render();
+      return;
+    }
+    state.attributionLoading = true;
+    state.attributionError = "";
+    render();
+    try {
+      var res = await api("/backtests/" + encodeURIComponent(id) + "/attribution");
+      state.attribution = res.attribution;
+    } catch (err) {
+      state.attributionError = err.message;
+    } finally {
+      state.attributionLoading = false;
+      render();
+    }
   }
 
   function bindBacktest() {
+    var universeSeg = $("#qBtUniverse");
+    if (universeSeg) {
+      $$("button", universeSeg).forEach(function (b) {
+        b.addEventListener("click", function () {
+          state.btUniverse = b.getAttribute("data-universe");
+          render();
+        });
+      });
+    }
+    var riskToggle = $("#qRiskEnable");
+    if (riskToggle) {
+      riskToggle.addEventListener("change", function () {
+        state.btRiskEnabled = riskToggle.checked;
+        render();
+      });
+    }
     var sel = $("#qBtStrategy");
     if (sel) {
       sel.addEventListener("change", function () {
@@ -783,6 +1138,12 @@
         state.strategyParams = {};
         (meta ? meta.params : []).forEach(function (p) { state.strategyParams[p.key] = p.default; });
         $("#qBtParams").innerHTML = paramFields(state.strategyKind, state.strategyParams);
+      });
+    }
+    var attrBtn = $("#qAttrRun");
+    if (attrBtn) {
+      attrBtn.addEventListener("click", function () {
+        loadAttribution(state.backtest && state.backtest.id);
       });
     }
     var run = $("#qBtRun");
@@ -817,6 +1178,9 @@
         syncFormFromBacktest(state.backtest);
         state.backtestLoading = false;
         render();
+        if (state.backtest.id && !state.attribution && !state.attributionLoading) {
+          loadAttribution(state.backtest.id);
+        }
       }).catch(function () { state.backtestLoading = false; });
     }
     if (state.backtest) renderBacktestCharts();
@@ -852,19 +1216,35 @@
     var mCanvas = $("#qMonthly");
     if (mCanvas && bt.metrics.monthly) {
       try {
-        state.charts.push(window.QuantCharts.heatmap(mCanvas, { months: bt.metrics.monthly }));
+        var months = bt.metrics.monthly.slice();
+        // metrics 口径里首月没有"上月末"可比，记成 0；这里用当月首尾权益补出真实收益
+        if (months.length && months[0].ret === 0) {
+          var ym = months[0].month;
+          var rows = eq.filter(function (r) { return String(r.date).slice(0, 7) === ym; });
+          if (rows.length > 1 && rows[0].equity > 0) {
+            months[0] = Object.assign({}, months[0], {
+              ret: rows[rows.length - 1].equity / rows[0].equity - 1,
+            });
+          }
+        }
+        state.charts.push(window.QuantCharts.heatmap(mCanvas, { months: months }));
       } catch (err) { /* ignore */ }
     }
   }
 
   async function runBacktest() {
     if (state.busy) return;
-    var symbols = $$("#qBtSymbols input:checked").map(function (i) { return i.value; });
-    if (!symbols.length) { toast("至少选一个标的", "error"); return; }
+    var usePool = state.btUniverse === "pool";
+    var symbols = usePool ? [] : $$("#qBtSymbols input:checked").map(function (i) { return i.value; });
+    if (!usePool && !symbols.length) { toast("至少选一个标的", "error"); return; }
     var params = {};
     $$("#qBtParams input[data-param]").forEach(function (i) { params[i.getAttribute("data-param")] = Number(i.value); });
+    var risk = readRiskFromForm();
+    state.btRiskEnabled = !!risk;
+    state.btRisk = risk;
     var body = {
       symbols: symbols,
+      universe: usePool ? "pool" : undefined,
       from: $("#qBtFrom").value,
       to: $("#qBtTo").value,
       initialCash: Number($("#qBtCash").value) || 100000,
@@ -873,6 +1253,7 @@
       slippage: Number($("#qBtSlip").value),
       rebalanceBand: Number($("#qBtBand").value),
       benchSecid: $("#qBtBench").value,
+      risk: risk,
       strategy: { kind: $("#qBtStrategy").value, params: params },
     };
     setBusy(true);
@@ -890,10 +1271,13 @@
     state.backtestSymbols = body.symbols.slice();
     try {
       var res = await api("/backtest", { method: "POST", body: JSON.stringify(body) });
-      state.backtest = res.result;
+      state.backtest = Object.assign({}, res.result, { id: res.id });
+      state.attribution = null;
+      state.attributionError = "";
       state.backtests = [];
       await loadBacktests().catch(function () {});
       toast("回测完成：" + pct(res.result.metrics.totalReturn));
+      if (res.id) loadAttribution(res.id);
     } catch (err) {
       toast(err.message, "error");
     } finally {

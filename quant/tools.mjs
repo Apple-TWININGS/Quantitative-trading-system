@@ -14,6 +14,10 @@ import { runBacktest } from "./engine.mjs";
 import { ensureBarsMany, sanitizeBars } from "./sync.mjs";
 import { fetchKline } from "./market.mjs";
 import { DEFAULT_WATCHLIST } from "./sync.mjs";
+import { crossSection, combineFactors, selectTop } from "./factors.mjs";
+import { computeAttribution } from "./attribution.mjs";
+import { POOL_NAME, poolSnapshot, syncPool } from "./pool.mjs";
+import { screenPool } from "./screen.mjs";
 
 /** 工具定义：与 OpenAI function calling 的格式一致 */
 export const QUANT_TOOL_DEFS = [
@@ -102,6 +106,50 @@ export const QUANT_TOOL_DEFS = [
       name: "quant_strategies",
       description: "列出可用的量化策略及其参数、默认值与说明。回测前先用它确认策略 ID 与参数名。",
       parameters: { type: "object", properties: {}, required: [] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "quant_screen_factors",
+      description: "用多因子模型在选股池里打分排序（动量 + 低波动 + 均线偏离），返回得分最高的股票。用于回答“今天该关注哪些票”“帮我选几只强势股”。",
+      parameters: {
+        type: "object",
+        properties: {
+          topN: { type: "number", description: "返回前几名，默认 10，最大 30" },
+          lookback: { type: "number", description: "动量/均线回看交易日，默认 60" },
+          industry: { type: "string", description: "只看某个行业（模糊匹配），可选" },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "quant_explain",
+      description: "对一次回测做归因分析：收益由哪些标的贡献、成本吃掉多少、在不同行情环境下表现如何、最好的和最差的月份。用于回答“这个策略为什么赚/亏”“亏损主要来自哪里”。",
+      parameters: {
+        type: "object",
+        properties: {
+          backtestId: { type: "string", description: "回测 ID；省略则取最近一次成功的回测" },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "quant_pool",
+      description: "查看或刷新多因子选股池（内置的大中盘行业样本，约 130 只）。action=list 查看成员与行业分布，action=sync 重新校验并补充行业/估值。",
+      parameters: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["list", "sync"], description: "list 或 sync" },
+        },
+        required: [],
+      },
     },
   },
 ];
@@ -333,6 +381,114 @@ export async function runQuantTool(name, args, { db }) {
       summary: "自选池 " + members.length + " 只",
       modelText: "自选池（" + DEFAULT_WATCHLIST + "，共 " + members.length + " 只）：\n" + lines.join("\n"),
     };
+  }
+
+  if (name === "quant_pool") {
+    const action = String(a.action || "list");
+    if (action === "sync") {
+      const res = await syncPool(db);
+      return {
+        ok: true,
+        summary: "选股池已刷新：" + res.valid + " 只有效",
+        modelText: "选股池同步完成：校验 " + res.checked + " 只，有效 " + res.valid +
+          " 只，覆盖 " + res.industries + " 个行业" + (res.invalid.length ? "；无效代码 " + res.invalid.join(",") : "") + "。",
+      };
+    }
+    const members = poolSnapshot(db);
+    if (!members.length) return { ok: false, summary: "选股池为空", modelText: "错误：选股池为空，请先执行 action=sync。" };
+    const byIndustry = {};
+    for (const m of members) byIndustry[m.industry || "未分类"] = (byIndustry[m.industry || "未分类"] || 0) + 1;
+    const top = Object.entries(byIndustry).sort((x, y) => y[1] - x[1]).slice(0, 12)
+      .map(([k, v]) => k + "×" + v).join("、");
+    return {
+      ok: true,
+      summary: "选股池 " + members.length + " 只",
+      modelText: "选股池（" + POOL_NAME + "）共 " + members.length + " 只，行业分布：" + top +
+        "\n成员示例：" + members.slice(0, 15).map((m) => m.name + "(" + m.code + ")").join("、"),
+    };
+  }
+
+  if (name === "quant_screen_factors") {
+    const topN = Math.min(30, Math.max(1, Number(a.topN) || 10));
+    const lookback = Math.min(250, Math.max(5, Number(a.lookback) || 60));
+    const industry = String(a.industry || "").trim();
+    let res = screenPool(db, { topN, lookback, industry });
+    if (res.insufficient) {
+      // 池子没数据时补一次行情再打分
+      try {
+        await syncPool(db);
+        const members = poolSnapshot(db).map((m) => m.secid);
+        await ensureBarsMany(db, members.slice(0, 140), { years: 2 });
+        res = screenPool(db, { topN, lookback, industry });
+      } catch (err) { /* 网络失败就按现状返回 */ }
+    }
+    if (!res.rows.length) {
+      return {
+        ok: false,
+        summary: "行情不足，无法打分",
+        modelText: "错误：选股池里只有 " + res.universe + " 只标的有足够历史行情（跳过 " + res.skipped +
+          " 只）。请先在工作台「选股」页点一次「同步选股池行情」。",
+      };
+    }
+    const lines = res.rows.map((r, i) =>
+      (i + 1) + ". " + r.name + "（" + r.code + "，" + (r.industry || "未分类") + "）" +
+      " 得分 " + fmtNum(r.score, 2) +
+      "｜动量 " + (r.momentum === null ? "—" : fmtPct(r.momentum)) +
+      "｜年化波动 " + (r.volatility === null ? "—" : fmtPct(r.volatility)) +
+      "｜均线偏离 " + (r.maDistance === null ? "—" : fmtPct(r.maDistance)));
+    return {
+      ok: true,
+      summary: "多因子打分完成，前 " + res.rows.length + " 名",
+      modelText: "多因子打分（动量 1 / 低波动 0.5 / 均线偏离 0.5，回看 " + res.lookback + " 日，池内 " +
+        res.universe + " 只，跳过 " + res.skipped + " 只数据不足）\n" + lines.join("\n"),
+    };
+  }
+
+  if (name === "quant_explain") {
+    let id = String(a.backtestId || "").trim();
+    if (!id) {
+      const latest = db.prepare(
+        "SELECT id FROM backtests WHERE status = 'done' ORDER BY created_at DESC LIMIT 1"
+      ).get();
+      if (!latest) return { ok: false, summary: "没有可归因的回测", modelText: "错误：还没有完成过回测，请先跑一次回测。" };
+      id = latest.id;
+    }
+    const row = db.prepare("SELECT * FROM backtests WHERE id = ?").get(id);
+    if (!row) return { ok: false, summary: "回测不存在", modelText: "错误：找不到回测 " + id };
+    const equity = db.prepare("SELECT date, equity, bench, cash, mv FROM backtest_equity WHERE bt_id = ? ORDER BY date").all(id);
+    const trades = db.prepare("SELECT date, secid, side, qty, price, amount, fee, tax, pnl, reason FROM backtest_trades WHERE bt_id = ? ORDER BY id").all(id);
+    const holdings = db.prepare("SELECT date, secid, qty, price, value, weight FROM backtest_holdings WHERE bt_id = ? ORDER BY date, secid").all(id);
+    const config = JSON.parse(row.config_json || "{}");
+    const attribution = computeAttribution({
+      equity, trades, holdings,
+      initialCash: Number(config.initialCash) || 100000,
+      bench: equity.map((r) => ({ date: r.date, value: r.bench })),
+    });
+    const s = attribution.summary;
+    const sym = attribution.bySymbol.slice(0, 5).map((x) =>
+      (getSymbol(db, x.secid)?.name || x.secid.split(".")[1]) + " " + (x.realizedPnl >= 0 ? "+" : "") + fmtNum(x.realizedPnl, 0) +
+      " 元（" + fmtPct(x.share) + "）").join("、");
+    const worst = attribution.bySymbol.slice().sort((x, y) => x.realizedPnl - y.realizedPnl).slice(0, 3)
+      .map((x) => (getSymbol(db, x.secid)?.name || x.secid.split(".")[1]) + " " + fmtNum(x.realizedPnl, 0)).join("、");
+    const months = attribution.byMonth.slice().sort((x, y) => y.ret - x.ret);
+    const bestMonth = months[0];
+    const worstMonth = months[months.length - 1];
+    const text = [
+      "归因分析（回测 " + id + "）：",
+      "- 区间收益 " + fmtPct(s.totalReturn) + "，期末 " + fmtNum(s.finalEquity, 0) + " 元，已实现盈亏 " + fmtNum(s.realizedPnl, 0) + " 元",
+      "- 成本：佣金+税费合计 " + fmtNum(s.totalFees + s.totalTax, 0) + " 元，占初始资金 " + fmtPct(s.costRatio),
+      "- 贡献前五：" + (sym || "无"),
+      "- 拖累前三：" + (worst || "无"),
+      "- 交易质量：胜率 " + fmtPct(attribution.byTrade.winRate, 1) + "，盈亏比 " + fmtNum(attribution.byTrade.payoffRatio, 2) +
+        "，平均持股 " + fmtNum(attribution.byTrade.avgHoldDays, 1) + " 天",
+      "- 持仓暴露：平均仓位 " + fmtPct(attribution.exposure.avgWeight) + "，平均持仓 " + fmtNum(attribution.exposure.avgPositions, 1) +
+        " 只，在场时间占比 " + fmtPct(attribution.exposure.timeInMarket),
+      "- 行情环境：上涨日 " + fmtNum(attribution.byRegime.up.days, 0) + " 天累计 " + fmtPct(attribution.byRegime.up.ret) +
+        "，下跌日 " + fmtNum(attribution.byRegime.down.days, 0) + " 天累计 " + fmtPct(attribution.byRegime.down.ret),
+      bestMonth ? "- 最佳月份 " + bestMonth.month + " " + fmtPct(bestMonth.ret) + "，最差月份 " + worstMonth.month + " " + fmtPct(worstMonth.ret) : "",
+      attribution.notes && attribution.notes.length ? "- 说明：" + attribution.notes.join("；") : "",
+    ].filter(Boolean).join("\n");
+    return { ok: true, summary: "归因完成：" + id, modelText: text };
   }
 
   return { ok: false, summary: "未知量化工具", modelText: "错误：未知工具 " + name };

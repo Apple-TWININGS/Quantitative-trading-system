@@ -9,6 +9,7 @@
  * - 所有指标在 prepare 里一次算完，decide 只做 O(标的数) 的查表，回测 10 年 × 300 只也只有千万级操作。
  */
 import { sma, ema, rsi, boll, macd, highest, lowest } from "./indicators.mjs";
+import { factorValue, crossSection, combineFactors, selectTop } from "./factors.mjs";
 
 function num(params, key, def) {
   const v = Number(params?.[key]);
@@ -324,7 +325,89 @@ const channelBreak = {
   },
 };
 
-export const STRATEGY_DEFS = [buyHold, maCross, rsiReversal, bollBreak, momentumRank, macdTrend, channelBreak];
+/* ============================================================
+   8. 多因子打分选股
+   ============================================================ */
+const factorRank = {
+  kind: "factor_rank",
+  name: "多因子打分",
+  description: "截面打分选股：动量 + 低波动 + 均线偏离按权重合成，等权持有得分最高的 TopN，定期调仓。适合 20 只以上的选股池。",
+  supportsMulti: true,
+  params: [
+    { key: "lookback", label: "动量/均线回看天数", type: "number", default: 60, min: 5, max: 250, step: 1 },
+    { key: "topN", label: "持有只数", type: "number", default: 5, min: 1, max: 30, step: 1 },
+    { key: "rebalance", label: "调仓间隔(交易日)", type: "number", default: 10, min: 1, max: 60, step: 1 },
+    { key: "wMomentum", label: "动量权重", type: "number", default: 1, min: 0, max: 3, step: 0.1 },
+    { key: "wVolatility", label: "低波动权重", type: "number", default: 0.5, min: 0, max: 3, step: 0.1 },
+    { key: "wMaDistance", label: "均线偏离权重", type: "number", default: 0.5, min: 0, max: 3, step: 0.1 },
+    { key: "minAmount", label: "最低成交额(亿元)", type: "number", default: 0.5, min: 0, max: 50, step: 0.1 },
+  ],
+  prepare() {
+    return {};
+  },
+  decide(ctx, prepared, params, state) {
+    const lookback = clamp(Math.round(num(params, "lookback", 60)), 5, 250);
+    const topN = clamp(Math.round(num(params, "topN", 5)), 1, 30);
+    const rebalance = clamp(Math.round(num(params, "rebalance", 10)), 1, 60);
+    const weightCache = [num(params, "wMomentum", 1), num(params, "wVolatility", 0.5), num(params, "wMaDistance", 0.5)];
+    const minAmount = Math.max(0, num(params, "minAmount", 0.5)) * 1e8;
+
+    if (!state.counter) state.counter = 0;
+    const isRebalanceDay = state.counter % rebalance === 0;
+    state.counter += 1;
+    if (!isRebalanceDay) return ctx.currentWeights();
+
+    // 1) 可用标的：当日有行情 + 近 20 日均成交额达标（流动性过滤，避免买不进出不来）
+    const entries = [];
+    const symbols = [];
+    for (const secid of ctx.symbols) {
+      const i = ctx.idx(secid);
+      if (i < 0) continue;
+      const series = ctx.series(secid);
+      const start = Math.max(0, i - 19);
+      let amountSum = 0;
+      let count = 0;
+      for (let k = start; k <= i; k += 1) {
+        const v = Number(series.amount ? series.amount[k] : 0);
+        if (Number.isFinite(v)) { amountSum += v; count += 1; }
+      }
+      const avgAmount = count > 0 ? amountSum / count : 0;
+      // 成交额缺失（备用数据源可能不提供 amount）时不做流动性过滤，避免把整池误杀
+      if (minAmount > 0 && avgAmount > 0 && avgAmount < minAmount) continue;      symbols.push(secid);
+      entries.push({ secid, series, i });
+    }
+    if (symbols.length < 1) return {};
+
+    // 2) 三个价量因子（估值因子需要历史 PE，全市场截面拿不到，避免未来函数就不用）
+    const momMap = crossSection({ type: "momentum", window: lookback }, entries);
+    const volMap = crossSection({ type: "volatility", window: 20 }, entries);
+    const maMap = crossSection({ type: "ma_distance", window: lookback }, entries);
+
+    const mom = symbols.map((s) => (momMap.get(s) === undefined ? null : momMap.get(s)));
+    // 波动率取负：低波动得高分
+    const vol = symbols.map((s) => {
+      const v = volMap.get(s);
+      return v === undefined || v === null ? null : -v;
+    });
+    const mad = symbols.map((s) => (maMap.get(s) === undefined ? null : maMap.get(s)));
+
+    // 3) 截面标准化后加权合成
+    const combined = combineFactors(
+      { momentum: mom, volatility: vol, ma_distance: mad },
+      { momentum: weightCache[0], volatility: weightCache[1], ma_distance: weightCache[2] },
+      { method: "zscore", minCoverage: 0.6 }
+    );
+    const picks = selectTop(combined.scores, topN);
+    if (!picks.length) return {};
+
+    const out = {};
+    const w = 1 / picks.length;
+    for (const idx of picks) out[symbols[idx]] = w;
+    return out;
+  },
+};
+
+export const STRATEGY_DEFS = [buyHold, maCross, rsiReversal, bollBreak, momentumRank, macdTrend, channelBreak, factorRank];
 
 const byKind = new Map(STRATEGY_DEFS.map((d) => [d.kind, d]));
 

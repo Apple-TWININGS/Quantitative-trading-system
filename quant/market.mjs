@@ -15,6 +15,7 @@ import { setTimeout as delay } from "node:timers/promises";
 const KLINE_HOST = "https://push2his.eastmoney.com";
 const QUOTE_HOST = "https://push2.eastmoney.com";
 const SEARCH_HOST = "https://searchapi.eastmoney.com";
+const TENCENT_HOST = "https://web.ifzq.gtimg.cn";
 
 const HEADERS = {
   "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
@@ -186,12 +187,75 @@ export function estimateBeg(period, limit) {
 }
 
 /**
+ * 腾讯 K 线（备用源）
+ *
+ * 东财对连续请求非常敏感，限流时整个 push2his 会直接断连。腾讯的 fqkline 接口
+ * 结构稳定、字段少，作为日线兜底非常合适。
+ * 只支持日线；复权用 qfq（腾讯的 qfqday 节点）。
+ */
+export async function fetchKlineTencent(secid, { adjust = "qfq", from = "", to = "", limit = 320 } = {}) {
+  const { market, code } = splitSecid(secid);
+  const sym = (market === 1 ? "sh" : "sz") + code;
+  const count = Math.max(30, Math.min(3000, Number(limit) || 320));
+  const fq = adjust === "none" ? "" : "qfq";
+  const url = TENCENT_HOST + "/appstock/app/fqkline/get?param=" + encodeURIComponent(sym + ",day,,," + count + "," + fq);
+  const json = await fetchJson(url, { timeout: 12000, retries: 2 });
+  const node = json && json.data ? json.data[sym] : null;
+  if (!node) throw new QuoteError("腾讯接口没有返回 " + sym + " 的 K 线");
+  const rows = Array.isArray(node.qfqday) ? node.qfqday
+    : Array.isArray(node.day) ? node.day
+      : Array.isArray(node.hfqday) ? node.hfqday : [];
+  const bars = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 5) continue;
+    const date = String(row[0]).slice(0, 10);
+    if (from && date < from) continue;
+    if (to && date > to) continue;
+    const open = Number(row[1]);
+    const close = Number(row[2]);
+    const high = Number(row[3]);
+    const low = Number(row[4]);
+    if (![open, close, high, low].every(Number.isFinite) || close <= 0) continue;
+    bars.push({
+      date,
+      open,
+      high,
+      low,
+      close,
+      volume: Number(row[5]) || 0,
+      amount: Number(row[6]) > 0 ? Number(row[6]) : 0,
+      pct: null,
+      turnover: null,
+    });
+  }
+  bars.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  return { secid, code, name: "", provider: "tencent", adjust, period: "1d", bars };
+}
+
+/**
  * 拉取 K 线。
  * @param {string} secid 形如 1.600519
  * @param {object} opts { period, adjust, from, to, limit }
  * 说明：limit 只在调用方没有显式给 from 时生效（用估算起始日缩小请求体，再截尾部）。
+ * 东方财富失败时（限流/断连）自动降级到腾讯，日线可用性因此不依赖单一数据源。
  */
-export async function fetchKline(secid, { period = "1d", adjust = "qfq", from = "", to = "", limit = 0 } = {}) {
+export async function fetchKline(secid, opts = {}) {
+  const { period = "1d", adjust = "qfq", from = "", to = "", limit = 0 } = opts;
+  try {
+    return await fetchKlineEastmoney(secid, opts);
+  } catch (err) {
+    if (period !== "1d") throw err;
+    try {
+      const fallback = await fetchKlineTencent(secid, { adjust, from, to, limit: limit || 320 });
+      if (!fallback.bars.length) throw new Error("腾讯备用源也没有数据");
+      return fallback;
+    } catch (err2) {
+      throw new QuoteError("东方财富与腾讯备用源都失败了：" + (err.message || err) + " / " + (err2.message || err2), { url: err.url });
+    }
+  }
+}
+
+async function fetchKlineEastmoney(secid, { period = "1d", adjust = "qfq", from = "", to = "", limit = 0 } = {}) {
   const klt = PERIOD_KLT[period];
   if (!klt) throw new QuoteError("不支持的周期：" + period);
   const fqt = ADJ_FQT[adjust] ?? 1;
@@ -235,6 +299,8 @@ function parseQuote(item) {
   const code = String(item.f12 || "");
   if (!code) return null;
   const secid = market + "." + code;
+  const numOrNull = (v) => (v === "-" || v === "" || v === undefined || v === null || !Number.isFinite(Number(v)))
+    ? null : Number(v);
   return {
     secid,
     code,
@@ -250,6 +316,10 @@ function parseQuote(item) {
     open: Number(item.f17) || 0,
     preClose: Number(item.f18) || 0,
     totalCap: Number(item.f20) || 0,
+    floatCap: Number(item.f21) || 0,
+    pe: numOrNull(item.f9),
+    pb: numOrNull(item.f23),
+    industry: String(item.f100 || "").trim(),
     turnover: item.f8 === "-" ? null : Number(item.f8),
   };
 }
@@ -274,7 +344,7 @@ export async function fetchSnapshot(secids, { ttl = QUOTE_TTL_MS, force = false 
       secids: batch.join(","),
       fltt: "2",
       invt: "2",
-      fields: "f2,f3,f4,f5,f6,f8,f12,f13,f14,f15,f16,f17,f18,f20",
+      fields: "f2,f3,f4,f5,f6,f8,f9,f12,f13,f14,f15,f16,f17,f18,f20,f21,f23,f100",
     });
     const url = QUOTE_HOST + "/api/qt/ulist.np/get?" + params.toString();
     const json = await fetchJson(url);

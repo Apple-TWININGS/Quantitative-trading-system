@@ -19,6 +19,10 @@ import {
 import { fetchSnapshot, fetchKline, fetchList, searchSymbols, normalizeSecid } from "./market.mjs";
 import { runBacktest } from "./engine.mjs";
 import { listStrategyMeta, getStrategyDef, normalizeParams } from "./strategies.mjs";
+import { computeAttribution } from "./attribution.mjs";
+import { POOL_NAME, poolSnapshot, syncPool, ensurePool } from "./pool.mjs";
+import { riskRules, DEFAULT_RISK } from "./risk.mjs";
+import { screenPool } from "./screen.mjs";
 import {
   listAccounts, createAccount, accountDetail, setAccountStatus, deleteAccount,
   tickAccount, replayAccount, computeWeights, startScheduler, getAccount,
@@ -149,6 +153,18 @@ export function createQuantApi({ db, dataRoot }) {
     const holdings = db.prepare(
       "SELECT date, secid, qty, price, value, weight FROM backtest_holdings WHERE bt_id = ? ORDER BY date, secid"
     ).all(id);
+    const config = jsonParse(row.config_json, {});
+    const secids = Array.isArray(config.symbols) ? config.symbols : [];
+    let symbolNames = {};
+    if (secids.length) {
+      try {
+        const placeholders = secids.map(() => "?").join(",");
+        const nameRows = db.prepare("SELECT secid, name FROM symbols WHERE secid IN (" + placeholders + ")").all(...secids);
+        symbolNames = Object.fromEntries(nameRows.filter((r) => r.name).map((r) => [r.secid, r.name]));
+      } catch {
+        symbolNames = {};
+      }
+    }
     return {
       id: row.id,
       name: row.name,
@@ -156,9 +172,10 @@ export function createQuantApi({ db, dataRoot }) {
       error: row.error,
       createdAt: row.created_at,
       finishedAt: row.finished_at,
-      config: jsonParse(row.config_json, {}),
+      config,
       strategy: jsonParse(row.strategy_json, {}),
       metrics: jsonParse(row.metrics_json, {}),
+      symbolNames,
       equity,
       trades,
       holdings,
@@ -190,6 +207,9 @@ export function createQuantApi({ db, dataRoot }) {
           clock: marketClock(),
           strategies: listStrategyMeta(),
           defaults: { watchlist: DEFAULT_WATCHLIST, years: DEFAULT_YEARS },
+          pool: { name: POOL_NAME, size: listUniverse(db, POOL_NAME).length },
+          riskRules: riskRules(),
+          riskDefaults: DEFAULT_RISK,
         });
       }
 
@@ -373,6 +393,38 @@ export function createQuantApi({ db, dataRoot }) {
         return send(res, 200, { ok: true });
       }
 
+      /* ----- 选股池 ----- */
+      if (req.method === "GET" && p === "/pool") {
+        const members = poolSnapshot(db);
+        return send(res, 200, {
+          ok: true,
+          name: POOL_NAME,
+          size: members.length,
+          syncedAt: db.prepare("SELECT value FROM meta WHERE key = 'pool_synced_at'").get()?.value || null,
+          members,
+          industries: [...new Set(members.map((m) => m.industry).filter(Boolean))].sort(),
+        });
+      }
+
+      if (req.method === "POST" && p === "/pool/sync") {
+        const res2 = await syncPool(db);
+        return send(res, 200, { ok: true, result: res2, size: listUniverse(db, POOL_NAME).length });
+      }
+
+      /* ----- 多因子选股 ----- */
+      if (req.method === "GET" && p === "/pool/screen") {
+        const topN = Math.min(50, Number(q.get("topN")) || 20);
+        const lookback = Math.min(250, Number(q.get("lookback")) || 60);
+        const industry = String(q.get("industry") || "");
+        const result = screenPool(db, { topN, lookback, industry });
+        return send(res, 200, { ok: true, ...result, syncedAt: db.prepare("SELECT value FROM meta WHERE key = 'pool_synced_at'").get()?.value || null });
+      }
+
+      /* ----- 风控规则说明 ----- */
+      if (req.method === "GET" && p === "/risk-rules") {
+        return send(res, 200, { ok: true, rules: riskRules(), defaults: DEFAULT_RISK });
+      }
+
       /* ----- 回测 ----- */
       if (req.method === "POST" && p === "/backtest") {
         const body = await readBody(req);
@@ -389,10 +441,15 @@ export function createQuantApi({ db, dataRoot }) {
           maxPositions: body.maxPositions,
           stopLossPct: body.stopLossPct,
           rebalanceBand: body.rebalanceBand,
+          risk: body.risk && typeof body.risk === "object" ? body.risk : null,
+          universe: body.universe === "pool" || body.universe === POOL_NAME ? "pool" : null,
         };
         if (!config.symbols.length) {
-          const members = listUniverse(db, String(body.watchlist || DEFAULT_WATCHLIST)).map((r) => r.secid);
-          config.symbols = members;
+          if (body.universe === "pool" || body.universe === POOL_NAME) {
+            config.symbols = listUniverse(db, POOL_NAME).map((r) => r.secid).slice(0, 200);
+          } else {
+            config.symbols = listUniverse(db, String(body.watchlist || DEFAULT_WATCHLIST)).map((r) => r.secid);
+          }
         }
         if (!config.symbols.length) return fail(res, 400, "没有可回测的标的。");
 
@@ -401,7 +458,9 @@ export function createQuantApi({ db, dataRoot }) {
           await withCalendar();
           const fill = await ensureBarsMany(db, [...config.symbols, config.benchSecid], { years: 10 });
           const result = await runBacktest(db, config);
-          result.missing = [...(result.missing || []), ...(fill.failed ? [] : [])];
+          if (fill.errors && fill.errors.length) {
+            result.warnings.push("部分标的行情同步失败： " + fill.errors.slice(0, 6).join("；"));
+          }
           persistBacktest(id, result);
           db.prepare("UPDATE backtests SET status = 'done', config_json = ?, strategy_json = ?, metrics_json = ?, finished_at = ? WHERE id = ?")
             .run(JSON.stringify(result.config), JSON.stringify(result.strategy), JSON.stringify(result.metrics), nowIso(), id);
@@ -434,6 +493,20 @@ export function createQuantApi({ db, dataRoot }) {
       }
 
       const btMatch = p.match(/^\/backtests\/([^/]+)$/);
+      const btAttrMatch = p.match(/^\/backtests\/([^/]+)\/attribution$/);
+      if (btAttrMatch && req.method === "GET") {
+        const record = loadBacktest(btAttrMatch[1]);
+        if (!record) return fail(res, 404, "回测记录不存在。");
+        if (record.status !== "done") return fail(res, 400, "回测尚未完成，无法归因。");
+        const attribution = computeAttribution({
+          equity: record.equity,
+          trades: record.trades,
+          holdings: record.holdings,
+          initialCash: Number(record.config.initialCash) || 100000,
+          bench: record.equity.map((r) => ({ date: r.date, value: r.bench })),
+        });
+        return send(res, 200, { ok: true, backtestId: record.id, strategy: record.strategy, attribution });
+      }
       if (btMatch) {
         const id = btMatch[1];
         if (req.method === "GET") {

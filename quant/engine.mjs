@@ -14,6 +14,7 @@ import { allTradingDays } from "./calendar.mjs";
 import { getStrategyDef, normalizeParams } from "./strategies.mjs";
 import { computeMetrics, drawdownSeries } from "./metrics.mjs";
 import { limitRatioFor } from "./market.mjs";
+import { applyRisk } from "./risk.mjs";
 
 export const DEFAULT_FEES = {
   commission: 0.00025, // 万 2.5
@@ -71,6 +72,8 @@ export async function runBacktest(db, config = {}) {
   const maxPositions = Number(config.maxPositions) > 0 ? Math.floor(Number(config.maxPositions)) : 0;
   const stopLossPct = Number(config.stopLossPct) > 0 ? Number(config.stopLossPct) : 0;
   const benchSecid = config.benchSecid || "1.000300";
+  // 组合风控层：只有显式传入 risk 才启用，保持老回测结果可复现
+  const riskConfig = config.risk && typeof config.risk === "object" ? { ...config.risk } : null;
 
   // ---- 交易日轴 ----
   const allDays = allTradingDays(db);
@@ -81,18 +84,26 @@ export async function runBacktest(db, config = {}) {
   const axis = allDays.filter((d) => d >= from && d <= to);
   if (axis.length < 2) throw new Error("回测区间内的交易日不足 2 天（" + from + " ~ " + to + "）。");
 
+  // 预热窗口：指标（均线、动量、因子）需要回测起点之前的历史，否则前 N 个交易日只能干等。
+  // 这里只影响"能读到多少历史"，交易仍然只在 axis（from~to）内发生。
+  const warmupBars = Math.max(0, Math.min(600, Number(config.warmupDays ?? 250)));
+  const firstAxisIdx = allDays.indexOf(axis[0]);
+  const loadFrom = firstAxisIdx > 0
+    ? allDays[Math.max(0, firstAxisIdx - warmupBars)]
+    : from;
+
   // ---- 数据装载 ----
   const seriesMap = {};
   const metaMap = {};
   const missing = [];
   for (const secid of symbols) {
-    const bars = readBars(db, secid, { period: "1d", adj: "qfq", from, to });
+    const bars = readBars(db, secid, { period: "1d", adj: "qfq", from: loadFrom, to });
     if (!bars.length) { missing.push(secid); seriesMap[secid] = emptySeries(); continue; }
     seriesMap[secid] = compactSeries(bars);
     const info = getSymbol(db, secid);
     const code = info?.code || secid.split(".")[1] || "";
     const name = info?.name || "";
-    metaMap[secid] = { code, name, limitRatio: limitRatioFor(code, name) };
+    metaMap[secid] = { code, name, industry: info?.industry || "", limitRatio: limitRatioFor(code, name) };
   }
   const usable = symbols.filter((s) => seriesMap[s].dates.length > 0);
   if (!usable.length) throw new Error("所选标的在区间内没有任何 K 线数据，请先同步行情。");
@@ -118,6 +129,13 @@ export async function runBacktest(db, config = {}) {
   const positions = new Map(); // secid -> {qty, avail, avgCost, lastPrice}
   let cash = initialCash;
   let pending = [];
+  let peakEquity = initialCash;
+  const riskCounts = {};
+  const riskExposure = [];
+  const industryMap = {};
+  for (const [secid, meta] of Object.entries(metaMap)) {
+    industryMap[secid] = meta.industry || "未分类";
+  }
   const trades = [];
   const equity = [];
   const holdingsRows = [];
@@ -254,6 +272,7 @@ export async function runBacktest(db, config = {}) {
     }
 
     const eq = equityAtClose();
+    if (eq > peakEquity) peakEquity = eq;
     let benchValue = null;
     if (benchSeries) {
       const bj = benchSeries.pos.get(date);
@@ -298,7 +317,7 @@ export async function runBacktest(db, config = {}) {
     let target = def.decide(ctx, prepared, params, strategyState) || {};
 
     // 参数化风控：止损 / 最大持仓数
-    const weights = {};
+    let weights = {};
     for (const [secid, w] of Object.entries(target)) {
       const ww = Number(w);
       if (!Number.isFinite(ww) || ww <= 0) continue;
@@ -321,6 +340,35 @@ export async function runBacktest(db, config = {}) {
     // 权重和不得超过 1
     const sum = Object.values(weights).reduce((a, b) => a + b, 0);
     if (sum > 1) for (const k of Object.keys(weights)) weights[k] /= sum;
+
+    // ---- 组合风控层（可选）----
+    if (riskConfig) {
+      const idxMap = {};
+      for (const secid of usable) {
+        const j = seriesMap[secid].pos.get(date);
+        idxMap[secid] = j === undefined ? -1 : j;
+      }
+      const applied = applyRisk({
+        weights,
+        risk: riskConfig,
+        seriesMap,
+        idxMap,
+        industryMap,
+        equity: eq,
+        peakEquity,
+      });
+      weights = applied.weights;
+      for (const adj of applied.adjustments) {
+        riskCounts[adj.type] = (riskCounts[adj.type] || 0) + 1;
+      }
+      riskExposure.push({
+        date,
+        exposure: applied.stats.grossExposure,
+        positions: applied.stats.positions,
+        vol: applied.stats.estimatedVol,
+        industries: applied.stats.industries,
+      });
+    }
 
     // 目标权重 → 次日开盘委托
     const eqNow = equityAtClose();
@@ -399,14 +447,31 @@ export async function runBacktest(db, config = {}) {
 
   return {
     config: {
-      from, to, initialCash, symbols, benchSecid,
+      from, to, loadFrom, warmupDays: warmupBars, initialCash, symbols, benchSecid,
       fees, slippage, minTradeAmount, maxPositions, stopLossPct, rebalanceBand,
       strategy: { kind: strategyKind, params },
+      risk: riskConfig,
+      universe: config.universe || null,
     },
     strategy: { kind: strategyKind, name: def.name, params },
+    symbolNames: Object.fromEntries(Object.entries(metaMap).map(([k, v]) => [k, v.name])),
     days: axis.length,
     missing,
     warnings,
+    risk: riskConfig
+      ? {
+        config: riskConfig,
+        counts: riskCounts,
+        exposure: riskExposure,
+        avgExposure: riskExposure.length
+          ? riskExposure.reduce((a, r) => a + r.exposure, 0) / riskExposure.length
+          : 0,
+        maxExposure: riskExposure.reduce((a, r) => Math.max(a, r.exposure), 0),
+        avgPositions: riskExposure.length
+          ? riskExposure.reduce((a, r) => a + r.positions, 0) / riskExposure.length
+          : 0,
+      }
+      : null,
     metrics,
     final: {
       cash,

@@ -10,7 +10,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 /** 数据库文件放在数据目录下，与 secrets.json 同级；EXE 版即 %LOCALAPPDATA%\DeepSeek Web */
 export function quantDbPath(dataRoot) {
@@ -30,6 +30,11 @@ CREATE TABLE IF NOT EXISTS symbols (
   name       TEXT NOT NULL DEFAULT '',
   board      TEXT NOT NULL DEFAULT 'main',
   type       TEXT NOT NULL DEFAULT 'stock',
+  industry   TEXT NOT NULL DEFAULT '',
+  pe         REAL,
+  pb         REAL,
+  market_cap REAL,
+  float_cap  REAL,
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_symbols_code ON symbols(code);
@@ -212,6 +217,7 @@ export function openDb(dataRoot) {
   db.exec("PRAGMA foreign_keys = ON");
   db.exec("PRAGMA busy_timeout = 5000");
   db.exec(SCHEMA);
+  migrate(db);
   const row = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
   const version = row ? Number(row.value) : 0;
   if (!version) {
@@ -228,6 +234,22 @@ export function closeDb() {
     try { cached.db.close(); } catch { /* ignore */ }
     cached = null;
   }
+}
+
+/**
+ * 结构迁移：老库补列。CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，所以单独处理。
+ */
+export function migrate(db) {
+  const cols = new Set(db.prepare("PRAGMA table_info(symbols)").all().map((r) => r.name));
+  const add = (name, ddl) => {
+    if (cols.has(name)) return;
+    db.exec("ALTER TABLE symbols ADD COLUMN " + ddl);
+  };
+  add("industry", "industry TEXT NOT NULL DEFAULT ''");
+  add("pe", "pe REAL");
+  add("pb", "pb REAL");
+  add("market_cap", "market_cap REAL");
+  add("float_cap", "float_cap REAL");
 }
 
 /* ---------- 通用小工具 ---------- */
@@ -308,15 +330,20 @@ export function barRange(db, secid, period = "1d", adj = "qfq") {
 export function upsertSymbols(db, rows) {
   if (!rows || !rows.length) return 0;
   const stmt = db.prepare(
-    "INSERT INTO symbols (secid, code, market, name, board, type, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) " +
+    "INSERT INTO symbols (secid, code, market, name, board, type, industry, pe, pb, market_cap, float_cap, updated_at) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
     "ON CONFLICT(secid) DO UPDATE SET name = excluded.name, board = excluded.board, " +
-    "type = excluded.type, updated_at = excluded.updated_at"
+    "type = excluded.type, industry = COALESCE(NULLIF(excluded.industry, ''), symbols.industry), " +
+    "pe = COALESCE(excluded.pe, symbols.pe), pb = COALESCE(excluded.pb, symbols.pb), " +
+    "market_cap = COALESCE(excluded.market_cap, symbols.market_cap), " +
+    "float_cap = COALESCE(excluded.float_cap, symbols.float_cap), updated_at = excluded.updated_at"
   );
   const ts = nowIso();
   db.exec("BEGIN");
   try {
     for (const r of rows) {
-      stmt.run(r.secid, r.code, r.market, r.name || "", r.board || "main", r.type || "stock", ts);
+      stmt.run(r.secid, r.code, r.market, r.name || "", r.board || "main", r.type || "stock",
+        r.industry || "", r.pe ?? null, r.pb ?? null, r.marketCap ?? null, r.floatCap ?? null, ts);
     }
     db.exec("COMMIT");
   } catch (err) {
@@ -326,16 +353,45 @@ export function upsertSymbols(db, rows) {
   return rows.length;
 }
 
+/**
+ * 用实时快照补全标的的行业与估值字段（东财快照自带 f9 市盈率、f23 市净率、f20/f21 市值、f100 行业）。
+ */
+export function upsertSymbolQuotes(db, quotes) {
+  if (!quotes || !quotes.length) return 0;
+  const stmt = db.prepare(
+    "UPDATE symbols SET industry = COALESCE(NULLIF(?, ''), industry), pe = COALESCE(?, pe), " +
+    "pb = COALESCE(?, pb), market_cap = COALESCE(?, market_cap), float_cap = COALESCE(?, float_cap), " +
+    "name = COALESCE(NULLIF(?, ''), name), updated_at = ? WHERE secid = ?"
+  );
+  const ts = nowIso();
+  let n = 0;
+  db.exec("BEGIN");
+  try {
+    for (const q of quotes) {
+      const r = stmt.run(q.industry || "", Number.isFinite(q.pe) ? q.pe : null,
+        Number.isFinite(q.pb) ? q.pb : null, Number.isFinite(q.totalCap) ? q.totalCap : null,
+        Number.isFinite(q.floatCap) ? q.floatCap : null, q.name || "", ts, q.secid);
+      n += r.changes || 0;
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  return n;
+}
+
 export function listSymbols(db, { limit = 50, offset = 0, keyword = "" } = {}) {
+  const cols = "secid, code, market, name, board, type, industry, pe, pb, market_cap, float_cap";
   const k = String(keyword || "").trim();
   if (k) {
     return db.prepare(
-      "SELECT secid, code, market, name, board, type FROM symbols " +
-      "WHERE code LIKE ? OR name LIKE ? ORDER BY code LIMIT ? OFFSET ?"
-    ).all("%" + k + "%", "%" + k + "%", limit, offset);
+      "SELECT " + cols + " FROM symbols " +
+      "WHERE code LIKE ? OR name LIKE ? OR industry LIKE ? ORDER BY code LIMIT ? OFFSET ?"
+    ).all("%" + k + "%", "%" + k + "%", "%" + k + "%", limit, offset);
   }
   return db.prepare(
-    "SELECT secid, code, market, name, board, type FROM symbols ORDER BY code LIMIT ? OFFSET ?"
+    "SELECT " + cols + " FROM symbols ORDER BY code LIMIT ? OFFSET ?"
   ).all(limit, offset);
 }
 
@@ -344,7 +400,9 @@ export function countSymbols(db) {
 }
 
 export function getSymbol(db, secid) {
-  return db.prepare("SELECT secid, code, market, name, board, type FROM symbols WHERE secid = ?").get(secid);
+  return db.prepare(
+    "SELECT secid, code, market, name, board, type, industry, pe, pb, market_cap, float_cap FROM symbols WHERE secid = ?"
+  ).get(secid);
 }
 
 /* ---------- 自选池 ---------- */

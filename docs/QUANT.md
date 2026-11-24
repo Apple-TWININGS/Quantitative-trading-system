@@ -6,14 +6,19 @@
 
 ```text
 quant/            服务端模块（全部零依赖，Node 20+ ESM）
-  db.mjs          node:sqlite schema、仓储函数
-  market.mjs      东方财富客户端
+  db.mjs          node:sqlite schema、仓储函数、结构迁移
+  market.mjs      东方财富客户端 + 腾讯 K 线兜底
   calendar.mjs    交易日历与交易时段
   sync.mjs        行情同步长任务
+  pool.mjs        选股池（134 只 / 58 行业）与行业估值补全
+  screen.mjs      多因子截面打分
+  factors.mjs     因子库与截面标准化合成
   indicators.mjs  技术指标
   metrics.mjs     绩效指标
   strategies.mjs  策略注册表
+  risk.mjs        组合风控
   engine.mjs      回测引擎
+  attribution.mjs 策略归因
   paper.mjs       模拟盘
   api.mjs         HTTP 路由
   tools.mjs       Agent 量化工具
@@ -33,7 +38,7 @@ quant.css         工作台样式
 | 表 | 用途 | 关键字段 |
 | --- | --- | --- |
 | `meta` | 键值元数据 | `key`, `value` |
-| `symbols` | 标的字典 | `secid`（如 `1.600519`）、`code`、`name`、`board` |
+| `symbols` | 标的字典 | `secid`（如 `1.600519`）、`code`、`name`、`board`、`industry`、`pe`、`pb`、`market_cap`、`float_cap` |
 | `bars` | 行情 | 主键 `(secid, period, adj, date)`，`open/high/low/close/volume/amount/pct/turnover` |
 | `universe` | 自选池 | 主键 `(name, secid)` |
 | `strategies` | 保存的策略参数组合 | `kind`, `params_json`, `universe_json` |
@@ -60,14 +65,17 @@ quant.css         工作台样式
 | 实时快照（批量） | `push2.eastmoney.com/api/qt/ulist.np/get` |
 | 全市场列表/榜单 | `push2.eastmoney.com/api/qt/clist/get` |
 | 代码/名称搜索 | `searchapi.eastmoney.com/api/suggest/get` |
+| **K 线备用源** | `web.ifzq.gtimg.cn/appstock/app/fqkline/get`（腾讯，仅日线） |
 
 要点：
 
 - K 线返回字符串数组，字段顺序是 `日期,开,收,高,低,量,额,振幅,涨跌幅,涨跌额,换手率` —— **开、收、高、低不是常见的 OHLC 顺序**；
+- 快照顺带提供 `f9` 市盈率、`f23` 市净率、`f20/f21` 市值、`f100` 行业，多因子与行业风控都依赖这几个字段；
 - `lmt` 参数在带 `beg/end` 时会被忽略，`market.mjs` 用"按根数估算 beg，再截尾部"的方式实现 limit；
 - 请求并发限制 6，失败按指数退避重试 3 次；
+- **东财限流时（HTTP 502 或连接被重置）日线自动降级到腾讯**，返回对象带 `provider: "tencent"`；腾讯不提供成交额，此时 `amount = 0`，流动性过滤会自动跳过而不是把整池过滤光；
 - 快照有 3 秒进程内缓存，模拟盘轮询不会打爆接口；
-- 列表接口容易被限流（HTTP 502）。降级策略：涨跌幅榜返回空并提示，自选池/搜索/K 线不受影响。
+- 全市场列表接口（`clist`）长期被限流，因此选股池用内置名单 + 实时快照校验的方式建立，失败时涨跌幅榜返回空并提示。
 
 ## 3. 回测引擎
 
@@ -85,9 +93,18 @@ quant.css         工作台样式
   rebalanceBand: 0.15,                    // 调仓阈值带
   maxPositions: 0,                        // 0 = 不限
   stopLossPct: 0,                         // 0 = 关闭
-  fees: { commission, minCommission, stampDuty, transferFee }
+  warmupDays: 250,                        // 预热窗口：回测起点前额外加载多少个交易日
+  fees: { commission, minCommission, stampDuty, transferFee },
+  risk: {                                 // 可选，传了才启用组合风控
+    maxWeight: 0.2, maxPositions: 8, industryCap: 0.35,
+    targetVol: 0.25, volLookback: 20, corrCap: 0.85,
+    maxDrawdown: 0.12, drawdownScale: 0.5,
+  },
+  universe: "pool",                       // 可选，仅用于回显
 }
 ```
+
+**预热窗口**是很关键的一处：引擎会把 `from` 之前 `warmupDays` 个交易日的数据一起读进来给指标预热，但交易仍然只发生在 `[from, to]`。没有它，均线/动量策略在回测开头几十天根本出不了信号（表现为"空仓三个月"，收益会被显著美化）。
 
 执行顺序（每个交易日）：
 
@@ -96,10 +113,12 @@ quant.css         工作台样式
 3. 涨停/跌停/停牌/T+1/现金校验，任一不满足则委托作废并记录原因；
 4. 按当日收盘价估值；
 5. 收盘后调用策略 `decide()` 得到目标权重；
-6. 应用风控（止损、最大持仓数、权重归一）；
+6. 应用风控：先把止损/最大持仓数落到权重上，再走 `risk.mjs` 的六条规则（持仓数 → 单票 → 行业 → 波动率 → 相关性 → 回撤熔断）；
 7. 目标权重与当前持仓的差异，在下一交易日开盘执行。
 
-返回：`{ config, strategy, days, metrics, equity[], trades[], holdings[], final, summary, warnings, missing }`。
+返回：`{ config, strategy, days, metrics, equity[], trades[], holdings[], final, summary, warnings, missing, risk, symbolNames }`。
+
+`risk` 为 `{ config, counts, exposure[], avgExposure, maxExposure, avgPositions }`，`counts` 记录每类规则触发次数；`symbolNames` 是 secid → 名称，供前端展示。
 
 `warnings` 会明确提示"一手超过初始资金""基准无数据"这类会导致空结果的问题。
 
@@ -143,6 +162,59 @@ quant.css         工作台样式
 
 新增策略后，在 `STRATEGY_DEFS` 里注册即可，前端策略页与回测下拉会自动出现。
 
+### 多因子策略怎么写
+
+`factor_rank` 是现成的模板（`strategies.mjs` 末尾），核心就三步：
+
+```js
+const entries = symbols.map((secid) => ({ secid, series, i }));      // 当日截面
+const momMap = crossSection({ type: "momentum", window: 60 }, entries);
+const volMap = crossSection({ type: "volatility", window: 20 }, entries);
+const combined = combineFactors(
+  { momentum, volatility, ma_distance },                              // 与 symbols 等长的数组
+  { momentum: 1, volatility: 0.5, ma_distance: 0.5 },
+  { method: "zscore", minCoverage: 0.6 }
+);
+const picks = selectTop(combined.scores, topN);                       // 下标数组
+```
+
+`factors.mjs` 提供 `factorTypes()`（6 种因子元信息）、`factorValue()`、`crossSection()`、`winsorize()`、`zscore()`、`rankNormalize()`、`normalizeFactor()`、`combineFactors()`、`selectTop()`。
+
+注意两点：
+
+- 波动率因子要取负再参与合成（低波动得高分）；
+- **估值因子（PE/PB）只用于实时选股**：快照只有当前值，把它塞进历史回测就是未来函数。
+
+## 4.1 组合风控
+
+`applyRisk()` 是纯函数，位于策略决策与委托生成之间，**只做减法**：
+
+| 规则 | 参数 | 行为 |
+| --- | --- | --- |
+| 持仓数 | `maxPositions` | 按权重保留前 N，其余置 0 |
+| 单票 | `maxWeight` | 逐个截断，不重新归一（主动降杠杆） |
+| 行业 | `industryCap` | 该行业总权重超限时按比例压缩该行业全部持仓 |
+| 波动率 | `targetVol` / `volLookback` | 用 `Σwᵢσᵢ` 作为组合波动保守估计，超目标整体缩放 |
+| 相关性 | `corrCap` / `corrLookback` | 两两相关系数超限时剔除权重较低的一只，循环到没有超限对 |
+| 回撤 | `maxDrawdown` / `drawdownScale` | 权益较前高回撤超限时，敞口乘 `drawdownScale` |
+
+每次调整都会写入 `adjustments`，最终聚合为 `risk.counts`，前端在回测页顶部展示"哪条规则触发了几次"。没有触发时不会改变策略行为（有测试保证）。
+
+## 4.2 策略归因
+
+`computeAttribution({ equity, trades, holdings, initialCash, bench })` 返回：
+
+- `summary`：区间收益、已实现/未实现盈亏、成本合计与占比、在场天数；
+- `bySymbol`：每只标的的买卖次数、成交额、已实现盈亏、贡献占比、胜率、平均持股天数；
+- `byMonth`：自然月收益与盈亏（首月用当月首日作基准）；
+- `byTrade`：胜率、盈亏因子、盈亏比、平均持股、最佳/最差单笔、最大连续亏损；
+- `cost`：佣金、印花税、总成本、成本占初始资金比例、笔均成本；
+- `exposure`：平均/最大仓位、平均/最大持仓数、在场时间占比；
+- `byRegime`：按基准涨跌把交易日分成 up/down/flat，分别统计天数、累计收益、胜率；
+- `notes`：口径提醒（缺少基准、无法 FIFO 配对、敞口分母等）。
+
+它完全离线：只读数据库里已落库的 `backtest_equity / backtest_trades / backtest_holdings`，所以对历史回测也能随时重算。
+
 ## 5. 模拟盘
 
 两种模式：
@@ -171,8 +243,13 @@ quant.css         工作台样式
 | GET | `/coverage?secids=` | 各标的行情覆盖区间 |
 | POST | `/sync` | 批量同步日线（长任务） |
 | GET | `/strategies`、POST `/strategies`、DELETE `/strategies/:id` | 策略参数组合 |
-| POST | `/backtest` | 运行回测并落库 |
+| POST | `/backtest` | 运行回测并落库（支持 `universe:"pool"` 与 `risk` 对象） |
 | GET | `/backtests`、`/backtests/:id`、DELETE | 历史回测 |
+| GET | `/backtests/:id/attribution` | 策略归因（读已落库的净值/成交/持仓） |
+| GET | `/pool` | 选股池成员、行业列表、同步时间 |
+| POST | `/pool/sync` | 校验并刷新选股池（补行业与估值） |
+| GET | `/pool/screen?topN=&lookback=&industry=` | 多因子截面打分排序 |
+| GET | `/risk-rules` | 风控规则说明与默认值 |
 | GET | `/market/movers?sort=&order=&size=` | 涨跌幅/成交额榜（可降级） |
 | GET | `/accounts`、POST `/accounts` | 模拟盘列表 / 创建（可自动回放） |
 | GET | `/accounts/:id`、DELETE | 账户详情 / 删除 |
@@ -191,6 +268,9 @@ Agent 工具循环里可用（`quant/tools.mjs`）：
 | `quant_kline` | 日线摘要：区间涨跌、均线位置、量能 |
 | `quant_backtest` | 真实规则回测，返回收益/回撤/夏普/胜率/基准 |
 | `quant_screen` | 涨幅榜 / 跌幅榜 / 成交额榜 |
+| `quant_screen_factors` | 多因子打分选股（动量/低波动/均线偏离） |
+| `quant_explain` | 回测归因：谁贡献了收益、成本吃掉多少、哪种行情吃亏 |
+| `quant_pool` | 查看或刷新选股池 |
 | `quant_watchlist` | 查看或添加自选池 |
 | `quant_strategies` | 列出策略 ID 与参数名 |
 
@@ -206,9 +286,15 @@ npm test
 | --- | --- |
 | `tests/indicators.test.mjs` | 指标数值、预热期、除零、含 null 输入 |
 | `tests/metrics.test.mjs` | 年化/回撤/夏普/月度/alpha-beta 口径与边界 |
+| `tests/factors.test.mjs` | 6 因子手算值、winsorize/zscore/rank、合成与 coverage |
+| `tests/risk.test.mjs` | 六条风控规则各自生效、空配置不改行为、相关性去重 |
+| `tests/attribution.test.mjs` | 标的/月份/行情环境/成本/FIFO 持股天数 |
 | `tests/engine.test.mjs` | T+1、一字涨停、停牌、止损、整手、现金非负、错误提示 |
+| `tests/factor-strategy.test.mjs` | 因子策略选中强势标的、风控后敞口与持仓数受限、归因可算 |
 | `tests/paper.test.mjs` | 回放初始资金、字段一致性、非交易时段不下单 |
 | `tests/tools.test.mjs` | 工具 schema、策略列表、自选池、日线摘要、回测工具 |
+
+共 101 个用例，全部离线。
 
 手动验证（会联网）：
 
@@ -221,9 +307,12 @@ node tests/manual/real-backtest.mjs    # 真实行情端到端回测
 
 | 现象 | 原因与处理 |
 | --- | --- |
-| 页面提示"数据源限流" | 东财列表接口 502，等几分钟或只使用自选池 |
+| 页面提示"数据源限流" | 东财列表接口 502，等几分钟或只使用自选池；K 线有腾讯兜底，一般不受影响 |
+| 回测开头几十天没成交 | 检查 `warmupDays`（默认 250）是否够覆盖策略最长指标周期；因子策略需要 60 日以上预热 |
 | K 线是老价格 / 复权突变 | 前复权会随后续分红变化，重新同步该标的即可 |
 | 回测 0 笔成交 | 看 `warnings`：多半是"一手超过初始资金"或策略未触发信号 |
+| 基准收益恒为 0 | 基准 `1.000300` 没同步，先同步该标的；否则行情环境归因也会全落进 flat |
+| 月度热力图首月 0.00% | `metrics.monthly` 首月没有上月可比；回测页会用当月首尾权益补出真实值 |
 | 模拟盘不撮合 | 只在交易日 09:30–11:30 / 13:00–15:00 生效，其余时间只刷市值 |
 | `SQLite is an experimental feature` | Node 对 `node:sqlite` 的正常提示，不影响功能 |
 | 端口被占用 | 设置 `PORT` 启动，或关闭已有实例 |
