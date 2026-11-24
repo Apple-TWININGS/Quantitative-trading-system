@@ -26,7 +26,7 @@ export function listJobs(limit = 10) {
   return [...jobs.values()].sort((a, b) => b.seq - a.seq).slice(0, limit);
 }
 
-function newJob(type, total) {
+export function createJob(type, total) {
   jobSeq += 1;
   const job = {
     id: "job_" + Date.now().toString(36) + "_" + jobSeq,
@@ -51,7 +51,7 @@ function newJob(type, total) {
   return job;
 }
 
-function finishJob(job, status, extra = {}) {
+export function finishJob(job, status, extra = {}) {
   job.status = status;
   job.finishedAt = nowIso();
   Object.assign(job, extra);
@@ -65,7 +65,7 @@ function finishJob(job, status, extra = {}) {
  * 东财对连续翻页比较敏感，这里逐页节流 + 重试 + 部分成功也落库。
  */
 export function startSymbolSync(db, { scope = "a", pageSize = 100, maxPages = 80 } = {}) {
-  const job = newJob("symbols", maxPages);
+  const job = createJob("symbols", maxPages);
   (async () => {
     const rows = [];
     let total = 0;
@@ -175,7 +175,7 @@ async function syncOne(db, secid, { years = DEFAULT_YEARS, period = "1d", adjust
  */
 export function startBarSync(db, secids, { years = DEFAULT_YEARS, period = "1d", adjust = "qfq", force = false } = {}) {
   const list = [...new Set(secids.filter(Boolean))];
-  const job = newJob("bars", list.length);
+  const job = createJob("bars", list.length);
   (async () => {
     let totalWrote = 0;
     const CONCURRENCY = 4;

@@ -2864,7 +2864,7 @@ server.listen(PORT, HOST, () => {
   }
   openBrowser(url);
   if (QUANT_DB) {
-    initQuant({ db: QUANT_DB, log }).catch((err) => console.error("[quant] 初始化失败：", err.message));
+    initQuant({ db: QUANT_DB, dataRoot: DATA_ROOT, log }).catch((err) => console.error("[quant] 初始化失败：", err.message));
   }
 });
 

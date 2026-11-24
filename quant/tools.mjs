@@ -18,6 +18,9 @@ import { crossSection, combineFactors, selectTop } from "./factors.mjs";
 import { computeAttribution } from "./attribution.mjs";
 import { POOL_NAME, poolSnapshot, syncPool } from "./pool.mjs";
 import { screenPool } from "./screen.mjs";
+import { listSignals } from "./signals.mjs";
+import { runOptimization } from "./optimize.mjs";
+import { evaluateFactorFromDb } from "./factor-service.mjs";
 
 /** 工具定义：与 OpenAI function calling 的格式一致 */
 export const QUANT_TOOL_DEFS = [
@@ -149,6 +152,55 @@ export const QUANT_TOOL_DEFS = [
           action: { type: "string", enum: ["list", "sync"], description: "list 或 sync" },
         },
         required: [],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "quant_signals",
+      description: "读取最近一次多因子信号（收盘后自动生成）：买入候选、退出提醒、观察名单，以及晨报文件路径。用于回答“今天有什么信号”“该关注哪些票”。",
+      parameters: {
+        type: "object",
+        properties: {
+          date: { type: "string", description: "交易日 YYYY-MM-DD，省略则取最近一次" },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "quant_optimize",
+      description: "小规模参数寻优（带样本内/外分割）。必须给出参数范围，例如 ranges={\"fast\":[3,5,7],\"slow\":[10,20,30]}。返回样本外最优参数与过拟合诊断。组合数超过 12 组会被拒绝。",
+      parameters: {
+        type: "object",
+        properties: {
+          symbols: { type: "string", description: "逗号分隔代码或名称，最多 15 只" },
+          strategy: { type: "string", description: "策略 ID，如 ma_cross" },
+          ranges: { type: "object", description: "参数范围，键为参数名、值为候选数组" },
+          objective: { type: "string", enum: ["sharpe", "calmar", "totalReturn", "excessReturn"], description: "优化目标" },
+          from: { type: "string", description: "开始日期，默认两年前" },
+          to: { type: "string", description: "结束日期，默认最新交易日" },
+        },
+        required: ["symbols", "strategy", "ranges"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "quant_factor_eval",
+      description: "检验一个因子到底有没有预测能力：计算 IC、IR、正 IC 占比、多空分层收益、单调性与头部换手。用于回答“动量因子管用吗”“这个因子值得用吗”。",
+      parameters: {
+        type: "object",
+        properties: {
+          type: { type: "string", enum: ["momentum", "reversal", "volatility", "ma_distance", "liquidity", "rsi"], description: "因子类型" },
+          window: { type: "number", description: "因子窗口（交易日），默认 60" },
+          horizons: { type: "string", description: "未来收益周期，逗号分隔，默认 5,10,20" },
+        },
+        required: ["type"],
       },
     },
   },
@@ -489,6 +541,120 @@ export async function runQuantTool(name, args, { db }) {
       attribution.notes && attribution.notes.length ? "- 说明：" + attribution.notes.join("；") : "",
     ].filter(Boolean).join("\n");
     return { ok: true, summary: "归因完成：" + id, modelText: text };
+  }
+
+  if (name === "quant_signals") {
+    const sig = listSignals(db, String(a.date || "").slice(0, 10) || null);
+    if (!sig.date) {
+      return {
+        ok: false,
+        summary: "还没有生成过信号",
+        modelText: "错误：还没有生成过信号。请在工作台「选股」页点一次「生成今日信号」，或等收盘后自动生成。",
+      };
+    }
+    const line = (x, extra) => "- " + (x.name || x.secid) + "（" + (x.code || "") + (x.industry ? "，" + x.industry : "") + "）" + (extra || "");
+    const buys = sig.buys.map((x) => line(x, " 得分 " + fmtNum(x.score, 2) + "，" + (x.reason || ""))).join("\n");
+    const exits = sig.exits.map((x) => line(x, " " + (x.reason || ""))).join("\n");
+    const watches = sig.watches.map((x) => line(x, " 得分 " + fmtNum(x.score, 2))).join("\n");
+    const report = db.prepare("SELECT path FROM reports WHERE kind = 'signals' AND trade_date = ?").get(sig.date);
+    return {
+      ok: true,
+      summary: "信号 " + sig.date + "：买入 " + sig.buys.length + "，退出 " + sig.exits.length,
+      modelText: "多因子信号（" + sig.date + "）\n\n买入候选（" + sig.buys.length + "）：\n" + (buys || "（无）") +
+        "\n\n退出提醒（" + sig.exits.length + "）：\n" + (exits || "（无）") +
+        "\n\n观察（" + sig.watches.length + "）：\n" + (watches || "（无）") +
+        (report ? "\n\n晨报文件：" + report.path : "") +
+        "\n\n提示：信号由因子模型自动生成，不构成投资建议。",
+    };
+  }
+
+  if (name === "quant_optimize") {
+    if (!a.symbols || !a.strategy || !a.ranges) {
+      return { ok: false, summary: "参数不全", modelText: "错误：symbols、strategy、ranges 都是必填的。" };
+    }
+    const r = await resolveSymbols(a.symbols, { limit: 15 });
+    if (!r.symbols.length) return { ok: false, summary: "找不到标的", modelText: "错误：无法识别 " + a.symbols };
+    const kind = String(a.strategy);
+    if (!getStrategyDef(kind)) return { ok: false, summary: "未知策略", modelText: "错误：未知策略 " + kind };
+    const days = allTradingDays(db);
+    if (!days.length) return { ok: false, summary: "交易日历为空", modelText: "错误：交易日历为空。" };
+    const to = String(a.to || "").slice(0, 10) || days[days.length - 1];
+    const from = String(a.from || "").slice(0, 10) || days[Math.max(0, days.length - 500)];
+    let comboCount = 1;
+    for (const key of Object.keys(a.ranges)) {
+      const arr = Array.isArray(a.ranges[key]) ? a.ranges[key] : String(a.ranges[key]).split(",");
+      comboCount *= arr.filter((v) => Number.isFinite(Number(v))).length || 1;
+    }
+    if (comboCount > 12) {
+      return {
+        ok: false,
+        summary: "组合太多（" + comboCount + "）",
+        modelText: "错误：Agent 侧寻优最多 12 组参数，当前 " + comboCount + " 组。请缩小取值，或到工作台「回测」页跑完整寻优。",
+      };
+    }
+    try {
+      await ensureBarsMany(db, r.symbols.map((x) => x.secid), { years: 5 });
+      const res = await runOptimization(db, {
+        symbols: r.symbols.map((x) => x.secid),
+        strategy: { kind, params: a.params || {} },
+        ranges: a.ranges,
+        from,
+        to,
+        objective: String(a.objective || "sharpe"),
+        splitRatio: 0.7,
+        maxCombos: 12,
+        initialCash: Number(a.initialCash) || 100000,
+      });
+      const fmt = (row) => Object.keys(row.params).map((k) => k + "=" + row.params[k]).join(", ") +
+        "｜样本内 " + fmtNum(row.is.objective, 2) + "｜样本外 " + fmtNum(row.oos.objective, 2) +
+        "｜OOS 收益 " + fmtPct(row.oos.totalReturn) + "｜OOS 回撤 " + fmtPct(-row.oos.maxDrawdown);
+      return {
+        ok: true,
+        summary: "寻优完成：样本外最优 " + fmtNum(res.bestByOOS.oos.objective, 2),
+        modelText: "参数寻优（" + kind + "，目标 " + res.config.objective + "，分割点 " + res.config.splitDate + "）\n" +
+          "- 样本内最优：" + fmt(res.bestByIS) + "\n" +
+          "- 样本外最优：" + fmt(res.bestByOOS) + "\n" +
+          "- 样本内外相关性 " + res.diagnostics.isOosCorr + "，样本内冠军在样本外排名 " +
+          res.diagnostics.bestISRankOOS + "/" + res.diagnostics.validCount + "\n" +
+          "- 诊断：" + res.diagnostics.notes.join("；") + "\n" +
+          "结论请以样本外表现为准，不要直接采用样本内冠军。",
+      };
+    } catch (err) {
+      return { ok: false, summary: "寻优失败", modelText: "错误：" + err.message };
+    }
+  }
+
+  if (name === "quant_factor_eval") {
+    const type = String(a.type || "momentum");
+    const window = Math.min(250, Math.max(5, Number(a.window) || 60));
+    const horizons = String(a.horizons || "5,10,20").split(",")
+      .map((v) => Number(v.trim())).filter((v) => Number.isFinite(v) && v > 0 && v <= 60);
+    try {
+      const pool = poolSnapshot(db).length >= 10 ? poolSnapshot(db).map((m) => m.secid) : [];
+      if (!pool.length) {
+        await syncPool(db);
+      }
+      const secids = pool.length ? pool : poolSnapshot(db).map((m) => m.secid);
+      const res = evaluateFactorFromDb(db, {
+        secids,
+        factor: { type, window },
+        horizons: horizons.length ? horizons : [5, 10, 20],
+        quantiles: 5,
+      });
+      const lines = res.results.filter((r) => !r.empty).map((r) =>
+        "- " + r.horizon + " 日：IC 均值 " + fmtNum(r.summary.mean, 3) + "，IR " + fmtNum(r.summary.ir, 2) +
+        "，正 IC 占比 " + fmtPct(r.summary.positiveRate, 0) + "，多空差 " + fmtPct(r.spread.topMinusBottom, 1) +
+        "，单调性 " + fmtNum(r.monotonicity, 2) +
+        "，分层 " + r.layered.map((l) => l.label + " " + fmtPct(l.meanForward, 1)).join(" / "));
+      return {
+        ok: true,
+        summary: "因子检验完成：" + type + "（" + window + " 日）",
+        modelText: "因子有效性检验（" + type + "，窗口 " + window + "，池内 " + (res.results[0]?.universe || 0) + " 只）\n" +
+          lines.join("\n") + "\n\n结论提示：" + res.notes.join("；"),
+      };
+    } catch (err) {
+      return { ok: false, summary: "因子检验失败", modelText: "错误：" + err.message };
+    }
   }
 
   return { ok: false, summary: "未知量化工具", modelText: "错误：未知工具 " + name };

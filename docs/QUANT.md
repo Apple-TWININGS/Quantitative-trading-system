@@ -13,11 +13,15 @@ quant/            服务端模块（全部零依赖，Node 20+ ESM）
   pool.mjs        选股池（134 只 / 58 行业）与行业估值补全
   screen.mjs      多因子截面打分
   factors.mjs     因子库与截面标准化合成
+  factor-eval.mjs 因子有效性检验（IC/IR/分层/单调性/换手）
+  factor-service.mjs 因子检验的数据库侧面板构建
+  signals.mjs     信号生成、晨报文件、收盘调度
   indicators.mjs  技术指标
   metrics.mjs     绩效指标
   strategies.mjs  策略注册表
   risk.mjs        组合风控
   engine.mjs      回测引擎
+  optimize.mjs    参数寻优（样本内/外分割 + 过拟合诊断）
   attribution.mjs 策略归因
   paper.mjs       模拟盘
   api.mjs         HTTP 路由
@@ -52,6 +56,8 @@ quant.css         工作台样式
 | `paper_trades` | 成交 | `price/amount/fee/tax/pnl` |
 | `paper_nav` | 净值快照 | `(account_id, ts)` |
 | `paper_events` | 运行日志 | `level`, `message` |
+| `signals` | 每日信号 | 主键 `(trade_date, secid, action)`，`action` 为 buy/exit/watch |
+| `reports` | 晨报索引 | `kind`, `trade_date`, `path`, `summary` |
 
 `bars.adj` 目前只写 `qfq`（前复权）。`period` 取值 `1d/60m/15m`，回测只用 `1d`。
 
@@ -215,6 +221,41 @@ const picks = selectTop(combined.scores, topN);                       // 下标�
 
 它完全离线：只读数据库里已落库的 `backtest_equity / backtest_trades / backtest_holdings`，所以对历史回测也能随时重算。
 
+## 4.3 因子有效性检验
+
+`factor-eval.mjs` 是纯计算库，输入面板记录 `{ date, secid, factor, forward }`：
+
+- `evaluatePanel(panel, { minCrossSection, quantiles })` → `icSeries / summary / layered / spread / monotonicity / coverage / topTurnover`；
+- `rankIC` 用秩相关，`icSummary.std` 用样本标准差；
+- 分层用名次分箱（各层样本数最多差 1），空层保留，所以 `layered.length === quantiles`；
+- `topTurnover` 是相邻两期头部名单的重合度，用来判断策略换手成本。
+
+`factor-service.mjs` 负责数据库侧：按交易日与标的自建"因子值 + 未来 h 日收益"面板，再对多个 horizon 分别评估。默认用选股池，也可以传任意 secid 列表。
+
+## 4.4 参数寻优
+
+`optimize.mjs` 的核心不是"找最优"，而是**证明结果是否可信**：
+
+1. `expandGrid` 展开参数笛卡尔积（每组参数取值上限 30，总数受 `maxCombos` 约束）；
+2. 按 `splitDate` 把区间切成样本内/外，两组参数各跑一次回测；
+3. 输出 `diagnostics`：
+   - `isOosCorr`：样本内目标与样本外目标的秩相关；
+   - `bestISRankOOS`：样本内冠军在样本外排行里的位置；
+   - `overfitCount`：样本内为正、样本外为负的组合数；
+   - `notes`：自动生成的中文结论；
+4. `marginal` 给出每个参数取值下的平均样本内/外表现，用来判断参数敏感性。
+
+寻优是后台任务（`startOptimization` 复用 `sync.mjs` 的任务注册表），前端轮询 `/jobs/:id`。
+
+## 4.5 信号与晨报
+
+`signals.mjs`：
+
+- `generateSignals(db, { topN, lookback, reportsDir })` 用与回测相同的因子口径打分，产出 buy / exit / watch 三类信号；
+- 退出规则：**得分为负**或**跌出候选区**（候选区 = 2×topN）；
+- 信号写入 `signals` 表（同日重复生成会覆盖），同时写 Markdown 晨报 `agent-workspace/reports/signals-YYYY-MM-DD.md`；
+- `startSignalScheduler` 在交易日 15:05 之后自动跑一次，服务启动 8 秒后也会检查一次。
+
 ## 5. 模拟盘
 
 两种模式：
@@ -249,6 +290,10 @@ const picks = selectTop(combined.scores, topN);                       // 下标�
 | GET | `/pool` | 选股池成员、行业列表、同步时间 |
 | POST | `/pool/sync` | 校验并刷新选股池（补行业与估值） |
 | GET | `/pool/screen?topN=&lookback=&industry=` | 多因子截面打分排序 |
+| POST | `/factor/evaluate` | 因子有效性检验（IC/IR/分层），body 里给 `factor`、`horizons` |
+| GET | `/signals`、POST `/signals/run` | 读取 / 生成当日信号 |
+| GET | `/report/latest` | 最近一份信号晨报（含正文） |
+| POST | `/optimize` | 提交参数寻优任务，返回 job id；结果在 `/jobs/:id` 的 `result` 里 |
 | GET | `/risk-rules` | 风控规则说明与默认值 |
 | GET | `/market/movers?sort=&order=&size=` | 涨跌幅/成交额榜（可降级） |
 | GET | `/accounts`、POST `/accounts` | 模拟盘列表 / 创建（可自动回放） |
@@ -270,6 +315,9 @@ Agent 工具循环里可用（`quant/tools.mjs`）：
 | `quant_screen` | 涨幅榜 / 跌幅榜 / 成交额榜 |
 | `quant_screen_factors` | 多因子打分选股（动量/低波动/均线偏离） |
 | `quant_explain` | 回测归因：谁贡献了收益、成本吃掉多少、哪种行情吃亏 |
+| `quant_factor_eval` | 因子有效性检验（IC/IR/分层） |
+| `quant_optimize` | 小规模参数寻优 + 过拟合诊断（≤12 组） |
+| `quant_signals` | 当日信号与晨报路径 |
 | `quant_pool` | 查看或刷新选股池 |
 | `quant_watchlist` | 查看或添加自选池 |
 | `quant_strategies` | 列出策略 ID 与参数名 |
@@ -287,14 +335,17 @@ npm test
 | `tests/indicators.test.mjs` | 指标数值、预热期、除零、含 null 输入 |
 | `tests/metrics.test.mjs` | 年化/回撤/夏普/月度/alpha-beta 口径与边界 |
 | `tests/factors.test.mjs` | 6 因子手算值、winsorize/zscore/rank、合成与 coverage |
+| `tests/factor-eval.test.mjs` | IC/IR 口径、分层分箱、单调性、头部换手 |
 | `tests/risk.test.mjs` | 六条风控规则各自生效、空配置不改行为、相关性去重 |
 | `tests/attribution.test.mjs` | 标的/月份/行情环境/成本/FIFO 持股天数 |
 | `tests/engine.test.mjs` | T+1、一字涨停、停牌、止损、整手、现金非负、错误提示 |
 | `tests/factor-strategy.test.mjs` | 因子策略选中强势标的、风控后敞口与持仓数受限、归因可算 |
+| `tests/optimize.test.mjs` | 网格展开、样本内外分割、诊断与后台任务 |
+| `tests/signals.test.mjs` | 信号生成、持仓退出提醒、空池安全失败、晨报落盘 |
 | `tests/paper.test.mjs` | 回放初始资金、字段一致性、非交易时段不下单 |
 | `tests/tools.test.mjs` | 工具 schema、策略列表、自选池、日线摘要、回测工具 |
 
-共 101 个用例，全部离线。
+共 129 个用例，全部离线。
 
 手动验证（会联网）：
 

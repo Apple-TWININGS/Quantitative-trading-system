@@ -10,7 +10,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 /** 数据库文件放在数据目录下，与 secrets.json 同级；EXE 版即 %LOCALAPPDATA%\DeepSeek Web */
 export function quantDbPath(dataRoot) {
@@ -200,6 +200,29 @@ CREATE TABLE IF NOT EXISTS paper_events (
   message    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_paper_events ON paper_events(account_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS signals (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  trade_date TEXT NOT NULL,
+  secid      TEXT NOT NULL,
+  action     TEXT NOT NULL,          -- buy / exit / watch
+  score      REAL,
+  price      REAL,
+  reason     TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (trade_date, secid, action)
+);
+CREATE INDEX IF NOT EXISTS idx_signals_date ON signals(trade_date, action);
+
+CREATE TABLE IF NOT EXISTS reports (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind       TEXT NOT NULL,
+  trade_date TEXT NOT NULL,
+  path       TEXT NOT NULL,
+  summary    TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (kind, trade_date)
+);
 `;
 
 let cached = null;

@@ -95,6 +95,25 @@
     screenTopN: 20,
     screenBusy: false,
     screenSyncedAt: null,
+    // 信号
+    signals: null,
+    signalsBusy: false,
+    signalsError: "",
+    // 参数寻优
+    optJob: null,
+    optResult: null,
+    optBusy: false,
+    optError: "",
+    optRanges: {},
+    optObjective: "sharpe",
+    optSplit: 0.7,
+    // 因子有效性
+    factorEval: null,
+    factorEvalBusy: false,
+    factorEvalError: "",
+    feType: "momentum",
+    feWindow: 60,
+    feHorizons: "5,10,20",
     // 回测扩展
     btUniverse: "watchlist",
     btRiskEnabled: false,
@@ -627,6 +646,79 @@
     return n > 0.5 ? "q-up" : n < -0.5 ? "q-down" : "";
   }
 
+  function signalsHtml() {
+    var s = state.signals;
+    if (state.signalsBusy) {
+      return '<section class="q-panel q-signal-panel"><p class="q-hint">正在生成信号…</p></section>';
+    }
+    var head = '<header class="q-panel-head"><h2>今日信号</h2>' +
+      '<div class="q-panel-tools">' +
+      '<span class="q-muted q-signal-date">' + (s && s.date ? esc(s.date) : "未生成") + '</span>' +
+      '<button class="q-btn q-btn-sm q-btn-primary" id="qSignalRun" type="button">生成今日信号</button>' +
+      '</div></header>';
+    if (state.signalsError) {
+      return '<section class="q-panel q-signal-panel">' + head + '<p class="q-hint">' + esc(state.signalsError) + '</p></section>';
+    }
+    if (!s || !s.date) {
+      return '<section class="q-panel q-signal-panel">' + head +
+        '<p class="q-hint">收盘后会自动生成（交易日 15:05 之后），也可以现在手动生成。信号会同时写成 Markdown 晨报，供 Agent 读取。</p></section>';
+    }
+    function list(title, items, cls, render) {
+      var body = items.length
+        ? items.map(render).join("")
+        : '<span class="q-muted">（无）</span>';
+      return '<div class="q-signal-col"><h3>' + title + '（' + items.length + '）</h3>' +
+        '<div class="q-signal-list ' + cls + '">' + body + '</div></div>';
+    }
+    var buys = list("买入候选", s.buys, "is-buy", function (b) {
+      return '<div class="q-signal-item"><strong>' + esc(b.name) + '</strong>' +
+        '<span class="q-code">' + esc(b.code) + '</span>' +
+        '<span class="q-signal-score">' + num(b.score, 2) + '</span>' +
+        '<em>' + esc(b.industry || "") + '</em></div>';
+    });
+    var exits = list("退出提醒", s.exits, "is-exit", function (e) {
+      return '<div class="q-signal-item"><strong>' + esc(e.name) + '</strong>' +
+        '<span class="q-code">' + esc(e.code) + '</span>' +
+        '<em>' + esc(e.reason || "") + '</em></div>';
+    });
+    var watches = list("观察", s.watches, "is-watch", function (w) {
+      return '<div class="q-signal-item"><strong>' + esc(w.name) + '</strong>' +
+        '<span class="q-code">' + esc(w.code) + '</span>' +
+        '<span class="q-signal-score q-muted">' + num(w.score, 2) + '</span></div>';
+    });
+    return '<section class="q-panel q-signal-panel">' + head +
+      '<div class="q-signal-grid">' + buys + exits + watches + '</div>' +
+      (s.reportPath ? '<p class="q-hint">晨报：' + esc(s.reportPath) + '</p>' : "") +
+      '</section>';
+  }
+
+  async function loadSignals() {
+    try {
+      var res = await api("/signals");
+      if (res.date) state.signals = res;
+    } catch (err) {
+      /* 没有信号不算错误 */
+    }
+  }
+
+  async function runSignals() {
+    if (state.signalsBusy) return;
+    state.signalsBusy = true;
+    state.signalsError = "";
+    render();
+    try {
+      var res = await api("/signals/run", { method: "POST", body: JSON.stringify({ topN: state.screenTopN, lookback: state.screenLookback }) });
+      state.signals = res;
+      toast("信号已生成：" + res.buys.length + " 买 / " + res.exits.length + " 退");
+    } catch (err) {
+      state.signalsError = err.message;
+      toast(err.message, "error");
+    } finally {
+      state.signalsBusy = false;
+      render();
+    }
+  }
+
   function screenHtml() {
     var rows = state.screenRows.map(function (r, i) {
       return '<tr class="q-row">' +
@@ -651,7 +743,7 @@
         ? "选股池行情还没同步，点右上角「同步池行情」"
         : "还没有打分结果，点「重新打分」");
 
-    return '' +
+    return signalsHtml() +
       '<section class="q-panel">' +
         '<header class="q-panel-head"><h2>多因子打分</h2>' +
           '<div class="q-panel-tools">' +
@@ -674,7 +766,7 @@
         '</tr></thead><tbody>' +
         (rows || '<tr><td colspan="9" class="q-empty-cell">' + esc(emptyText) + '</td></tr>') +
         '</tbody></table></div>' +
-      '</section>';
+      '</section>' + factorEvalHtml();
   }
 
   async function loadScreen() {
@@ -731,6 +823,93 @@
     return null;
   }
 
+  var FACTOR_OPTIONS = [
+    ["momentum", "动量"],
+    ["reversal", "反转"],
+    ["volatility", "波动率"],
+    ["ma_distance", "均线偏离"],
+    ["liquidity", "流动性"],
+    ["rsi", "RSI"],
+  ];
+
+  function factorEvalHtml() {
+    var r = state.factorEval;
+    var body = "";
+    if (state.factorEvalBusy) {
+      body = '<p class="q-hint">计算中…（134 只 × 3 个周期的截面计算）</p>';
+    } else if (state.factorEvalError) {
+      body = '<p class="q-hint">' + esc(state.factorEvalError) + '</p>';
+    } else if (r) {
+      var rows = r.results.filter(function (x) { return !x.empty; }).map(function (x) {
+        var layers = (x.layered || []).map(function (l) {
+          return '<span class="q-chip q-chip-soft" title="' + esc(l.label) + '">' + pct(l.meanForward, 1) + '</span>';
+        }).join(" ");
+        return '<tr><td class="q-num">' + x.horizon + ' 日</td>' +
+          '<td class="q-num ' + signedClass(x.summary.mean) + '">' + num(x.summary.mean, 3) + '</td>' +
+          '<td class="q-num">' + num(x.summary.ir, 2) + '</td>' +
+          '<td class="q-num">' + pct(x.summary.positiveRate, 0) + '</td>' +
+          '<td class="q-num ' + signedClass(x.spread.topMinusBottom) + '">' + pct(x.spread.topMinusBottom, 1) + '</td>' +
+          '<td class="q-num">' + num(x.monotonicity, 2) + '</td>' +
+          '<td class="q-num q-muted">' + (x.topTurnover === null ? "—" : pct(x.topTurnover, 0)) + '</td>' +
+          '<td class="q-layer-cell">' + layers + '</td></tr>';
+      }).join("");
+      var notes = (r.notes || []).map(function (n) { return "<li>" + esc(n) + "</li>"; }).join("");
+      body = '<div class="q-table-wrap"><table class="q-table q-table-sm"><thead><tr>' +
+        '<th class="q-num">周期</th><th class="q-num">平均 IC</th><th class="q-num">IR</th><th class="q-num">正 IC 占比</th>' +
+        '<th class="q-num">多空差</th><th class="q-num">单调性</th><th class="q-num">头部换手重合</th><th>分层收益 Q1→Q5</th>' +
+        '</tr></thead><tbody>' + (rows || '<tr><td colspan="8" class="q-empty-cell">没有有效结果</td></tr>') + '</tbody></table></div>' +
+        '<ul class="q-notes">' + notes + '</ul>' +
+        '<p class="q-hint">检验区间 ' + esc(r.results[0] && r.results[0].icSeries && r.results[0].icSeries.length ? r.results[0].icSeries[0].date + " ~ " + r.results[0].icSeries[r.results[0].icSeries.length - 1].date : "") +
+        '，池内 ' + (r.results[0] ? r.results[0].universe : 0) + ' 只标的。</p>';
+    } else {
+      body = '<p class="q-hint">用 IC / IR 和分层收益检验一个因子到底有没有预测能力。默认检验动量因子 60 日、未来 5/10/20 日收益。</p>';
+    }
+    return '<details class="q-risk q-optimize q-factoreval" id="qFeBox">' +
+      '<summary><strong>因子有效性检验（IC / IR / 分层）</strong></summary>' +
+      '<div class="q-form q-form-inline">' +
+        '<label class="q-field"><span>因子</span><select class="q-input" id="qFeType">' +
+          FACTOR_OPTIONS.map(function (f) {
+            return '<option value="' + f[0] + '"' + (state.feType === f[0] ? " selected" : "") + '>' + f[1] + '</option>';
+          }).join("") +
+        '</select></label>' +
+        '<label class="q-field"><span>窗口</span><input class="q-input q-input-num" id="qFeWindow" type="number" value="' + state.feWindow + '" min="5" max="250" step="5"></label>' +
+        '<label class="q-field"><span>未来周期</span><input class="q-input" id="qFeHorizons" value="' + esc(state.feHorizons) + '" placeholder="5,10,20"></label>' +
+        '<button class="q-btn q-btn-sm q-btn-primary" id="qFeRun" type="button"' + (state.factorEvalBusy ? " disabled" : "") + '>' +
+          (state.factorEvalBusy ? "检验中…" : "开始检验") + '</button>' +
+      '</div>' + body +
+      '</details>';
+  }
+
+  async function runFactorEval() {
+    if (state.factorEvalBusy) return;
+    state.feType = $("#qFeType").value;
+    state.feWindow = Number($("#qFeWindow").value) || 60;
+    state.feHorizons = $("#qFeHorizons").value;
+    var horizons = String(state.feHorizons).split(",")
+      .map(function (v) { return Number(v.trim()); })
+      .filter(function (v) { return Number.isFinite(v) && v > 0 && v <= 60; });
+    state.factorEvalBusy = true;
+    state.factorEvalError = "";
+    render();
+    try {
+      var res = await api("/factor/evaluate", {
+        method: "POST",
+        body: JSON.stringify({
+          factor: { type: state.feType, window: state.feWindow },
+          horizons: horizons.length ? horizons : [5, 10, 20],
+          quantiles: 5,
+        }),
+      });
+      state.factorEval = res;
+    } catch (err) {
+      state.factorEvalError = err.message;
+      toast(err.message, "error");
+    } finally {
+      state.factorEvalBusy = false;
+      render();
+    }
+  }
+
   function bindScreen() {
     var run = $("#qScreenRun");
     if (run) run.addEventListener("click", function () {
@@ -741,6 +920,10 @@
     });
     var sync = $("#qScreenSync");
     if (sync) sync.addEventListener("click", syncPoolQuotes);
+    var signalBtn = $("#qSignalRun");
+    if (signalBtn) signalBtn.addEventListener("click", runSignals);
+    var feBtn = $("#qFeRun");
+    if (feBtn) feBtn.addEventListener("click", runFactorEval);
     $$("[data-add]").forEach(function (btn) {
       btn.addEventListener("click", async function () {
         try {
@@ -759,7 +942,7 @@
     });
     if (!state.screenRows.length && !state.screenBusy && !state.screenTried) {
       state.screenTried = true;
-      loadScreen();
+      loadSignals().then(function () { loadScreen(); });
     }
   }
 
@@ -914,6 +1097,7 @@
               '<div class="q-params q-params-3" id="qRiskParams">' + riskFieldsHtml() + '</div>' +
               '<p class="q-hint">风控只做减法：压单票/行业集中度、降杠杆，不会放大仓位。回撤熔断触发后敞口降到设定比例。</p>' +
             '</details>' +
+            optimizeHtml() +
             '<button class="q-btn q-btn-primary q-btn-block" id="qBtRun" type="button"' + (state.busy ? " disabled" : "") + '>' +
               '<svg><use href="#i-play"/></svg>' + (state.busy ? "回测中…" : "运行回测") + '</button>' +
             '<p class="q-hint">收盘出信号、次日开盘成交；佣金万 2.5（最低 5 元）、印花税 0.05%、过户费 0.001%。</p>' +
@@ -1113,6 +1297,146 @@
     }
   }
 
+  var OPT_OBJECTIVES = [
+    ["sharpe", "夏普"],
+    ["calmar", "卡玛"],
+    ["totalReturn", "总收益"],
+    ["excessReturn", "超额收益"],
+  ];
+
+  function optRangeFields() {
+    var meta = findMeta(state.strategyKind);
+    if (!meta) return "";
+    var numeric = meta.params.filter(function (p) { return p.type === "number"; });
+    if (!numeric.length) return '<p class="q-hint">该策略没有数值参数，无法寻优。</p>';
+    return numeric.map(function (p) {
+      var d = Number(p.default);
+      var step = Number(p.step) || 1;
+      var lo = p.min === undefined ? d - step : p.min;
+      var hi = p.max === undefined ? d + step : p.max;
+      var suggest = [Math.max(lo, d - step), d, Math.min(hi, d + step)]
+        .filter(function (v, i, arr) { return arr.indexOf(v) === i; });
+      var saved = state.optRanges[p.key];
+      var value = saved !== undefined ? saved : suggest.join(",");
+      return '<label class="q-field"><span>' + esc(p.label) + '</span>' +
+        '<input class="q-input" data-opt="' + esc(p.key) + '" value="' + esc(value) + '" placeholder="' + esc(suggest.join(",")) + '"></label>';
+    }).join("");
+  }
+
+  function countCombos() {
+    var total = 1;
+    $$("#qOptRanges input[data-opt]").forEach(function (i) {
+      var n = String(i.value).split(",").filter(function (v) { return Number.isFinite(Number(v.trim())) && v.trim() !== ""; }).length;
+      total *= Math.max(1, n);
+    });
+    return total;
+  }
+
+  function optimizeHtml() {
+    var r = state.optResult;
+    var resultHtml = "";
+    if (state.optBusy) {
+      resultHtml = '<p class="q-hint">寻优中…（每多一组参数，时间近似线性增加）</p>';
+    } else if (state.optError) {
+      resultHtml = '<p class="q-hint">' + esc(state.optError) + '</p>';
+    } else if (r) {
+      var top = r.results.filter(function (x) { return x.oos; })
+        .sort(function (a, b) { return b.oos.objective - a.oos.objective; })
+        .slice(0, 10);
+      var rows = top.map(function (x, i) {
+        var params = Object.keys(x.params).map(function (k) { return k + "=" + x.params[k]; }).join(", ");
+        return '<tr><td class="q-rank">' + (i + 1) + '</td>' +
+          '<td class="q-code">' + esc(params) + '</td>' +
+          '<td class="q-num">' + num(x.is.objective, 2) + '</td>' +
+          '<td class="q-num">' + pct(x.is.totalReturn) + '</td>' +
+          '<td class="q-num">' + num(x.oos.objective, 2) + '</td>' +
+          '<td class="q-num ' + signedClass(x.oos.totalReturn) + '">' + pct(x.oos.totalReturn) + '</td>' +
+          '<td class="q-num q-down">' + pct(-x.oos.maxDrawdown) + '</td></tr>';
+      }).join("");
+      var notes = (r.diagnostics.notes || []).map(function (n) { return "<li>" + esc(n) + "</li>"; }).join("");
+      resultHtml = '<div class="q-table-wrap"><table class="q-table q-table-sm"><thead><tr>' +
+        '<th>#</th><th>参数</th><th class="q-num">样本内目标</th><th class="q-num">样本内收益</th>' +
+        '<th class="q-num">样本外目标</th><th class="q-num">样本外收益</th><th class="q-num">样本外回撤</th>' +
+        '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
+        '<ul class="q-notes">' + notes + '</ul>' +
+        '<p class="q-hint">分割点 ' + esc(r.config.splitDate) + '，共 ' + r.config.valid + '/' + r.config.combos +
+        ' 组有效；样本内外排序相关 ' + (r.diagnostics.isOosCorr === null ? "—" : num(r.diagnostics.isOosCorr, 2)) +
+        '。请以样本外表现决策。</p>';
+    }
+    return '<details class="q-risk q-optimize" id="qOptBox">' +
+      '<summary><strong>参数寻优（样本内 / 样本外分割）</strong></summary>' +
+      '<div class="q-params q-params-3" id="qOptRanges">' + optRangeFields() + '</div>' +
+      '<div class="q-form-row">' +
+        '<label class="q-field"><span>优化目标</span><select class="q-input" id="qOptObjective">' +
+          OPT_OBJECTIVES.map(function (o) {
+            return '<option value="' + o[0] + '"' + (state.optObjective === o[0] ? " selected" : "") + '>' + o[1] + '</option>';
+          }).join("") +
+        '</select></label>' +
+        '<label class="q-field"><span>样本内占比</span><input class="q-input" id="qOptSplit" type="number" value="' + state.optSplit + '" min="0.5" max="0.9" step="0.05"></label>' +
+      '</div>' +
+      '<button class="q-btn q-btn-block" id="qOptRun" type="button"' + (state.optBusy ? " disabled" : "") + '>' +
+        (state.optBusy ? "寻优中…" : "运行寻优") + '</button>' +
+      '<p class="q-hint">每个参数填候选值（逗号分隔）。样本内挑出来的"最优"往往经不起样本外检验，页面会给出一致性诊断。</p>' +
+      resultHtml +
+      '</details>';
+  }
+
+  async function runOptimization() {
+    if (state.optBusy) return;
+    var ranges = {};
+    $$("#qOptRanges input[data-opt]").forEach(function (i) {
+      var vals = String(i.value).split(",").map(function (v) { return Number(v.trim()); }).filter(function (v) { return Number.isFinite(v); });
+      state.optRanges[i.getAttribute("data-opt")] = i.value;
+      if (vals.length) ranges[i.getAttribute("data-opt")] = vals;
+    });
+    if (!Object.keys(ranges).length) { toast("至少给一个参数范围", "error"); return; }
+    var combos = 1;
+    Object.keys(ranges).forEach(function (k) { combos *= ranges[k].length; });
+    if (combos > 60) { toast("组合数 " + combos + " 超过 60，请缩小范围", "error"); return; }
+    state.optObjective = $("#qOptObjective").value;
+    state.optSplit = Number($("#qOptSplit").value) || 0.7;
+    var usePool = state.btUniverse === "pool";
+    var symbols = usePool ? [] : $$("#qBtSymbols input:checked").map(function (i) { return i.value; });
+    state.optBusy = true;
+    state.optError = "";
+    state.optResult = null;
+    render();
+    try {
+      var res = await api("/optimize", {
+        method: "POST",
+        body: JSON.stringify({
+          symbols: symbols,
+          universe: usePool ? "pool" : undefined,
+          strategy: { kind: state.strategyKind, params: readParams("#qBtParams") },
+          ranges: ranges,
+          from: $("#qBtFrom") ? $("#qBtFrom").value : state.btFrom,
+          to: $("#qBtTo") ? $("#qBtTo").value : state.btTo,
+          objective: state.optObjective,
+          splitRatio: state.optSplit,
+          initialCash: state.btCash || 100000,
+          benchSecid: state.btBench || "1.000300",
+        }),
+      });
+      var job = await pollJobQuiet(res.job);
+      if (!job) throw new Error("寻优超时");
+      if (job.status === "failed") throw new Error(job.message || "寻优失败");
+      state.optResult = job.result;
+      toast("寻优完成：" + job.result.config.valid + " 组有效");
+    } catch (err) {
+      state.optError = err.message;
+      toast(err.message, "error");
+    } finally {
+      state.optBusy = false;
+      render();
+    }
+  }
+
+  function readParams(scope) {
+    var out = {};
+    $$(scope + " input[data-param]").forEach(function (i) { out[i.getAttribute("data-param")] = Number(i.value); });
+    return out;
+  }
+
   function bindBacktest() {
     var universeSeg = $("#qBtUniverse");
     if (universeSeg) {
@@ -1146,6 +1470,8 @@
         loadAttribution(state.backtest && state.backtest.id);
       });
     }
+    var optBtn = $("#qOptRun");
+    if (optBtn) optBtn.addEventListener("click", runOptimization);
     var run = $("#qBtRun");
     if (run) run.addEventListener("click", runBacktest);
     $$("tr[data-bt]").forEach(function (tr) {

@@ -5,6 +5,7 @@
  * 这里只做"参数校验 → 调用引擎 → 落库 → 返回 JSON"，业务逻辑都在 quant/*.mjs。
  */
 import crypto from "node:crypto";
+import path from "node:path";
 import {
   listSymbols, countSymbols, getSymbol, upsertSymbols,
   listUniverse, listUniverseNames, addUniverse, removeUniverse,
@@ -23,6 +24,9 @@ import { computeAttribution } from "./attribution.mjs";
 import { POOL_NAME, poolSnapshot, syncPool, ensurePool } from "./pool.mjs";
 import { riskRules, DEFAULT_RISK } from "./risk.mjs";
 import { screenPool } from "./screen.mjs";
+import { generateSignals, listSignals, latestReport, startSignalScheduler } from "./signals.mjs";
+import { startOptimization, OBJECTIVES } from "./optimize.mjs";
+import { evaluateFactorFromDb, defaultSecids } from "./factor-service.mjs";
 import {
   listAccounts, createAccount, accountDetail, setAccountStatus, deleteAccount,
   tickAccount, replayAccount, computeWeights, startScheduler, getAccount,
@@ -77,6 +81,15 @@ function shortId(prefix) {
   return prefix + "_" + Date.now().toString(36) + crypto.randomBytes(3).toString("hex");
 }
 
+/** 确保选股池存在；网络失败时继续用已有池，不阻断信号生成 */
+async function ensurePoolQuiet(db) {
+  try {
+    await ensurePool(db);
+  } catch {
+    /* 忽略：池子已有成员时无需同步 */
+  }
+}
+
 const KLINE_CACHE_TTL = 30 * 1000;
 
 /**
@@ -85,6 +98,7 @@ const KLINE_CACHE_TTL = 30 * 1000;
  */
 export function createQuantApi({ db, dataRoot }) {
   const klineCache = new Map();
+  const reportsDir = path.join(dataRoot, "agent-workspace", "reports");
 
   /* ---------- 后端就绪状态 ---------- */
 
@@ -420,6 +434,86 @@ export function createQuantApi({ db, dataRoot }) {
         return send(res, 200, { ok: true, ...result, syncedAt: db.prepare("SELECT value FROM meta WHERE key = 'pool_synced_at'").get()?.value || null });
       }
 
+      /* ----- 实时信号 ----- */
+      if (req.method === "GET" && p === "/signals") {
+        const date = String(q.get("date") || "").slice(0, 10) || null;
+        return send(res, 200, { ok: true, ...listSignals(db, date), clock: marketClock() });
+      }
+
+      if (req.method === "POST" && p === "/signals/run") {
+        const body = await readBody(req);
+        await ensurePoolQuiet(db);
+        const res2 = await generateSignals(db, {
+          topN: Number(body.topN) || 10,
+          lookback: Number(body.lookback) || 60,
+          reportsDir,
+        });
+        if (!res2.ok) return fail(res2.error.includes("行情") ? 409 : 400, res2.error);
+        return send(res, 200, { ok: true, ...res2 });
+      }
+
+      if (req.method === "GET" && p === "/report/latest") {
+        const report = latestReport(db);
+        if (!report) return fail(res, 404, "还没有生成过晨报。");
+        return send(res, 200, { ok: true, report });
+      }
+
+      /* ----- 参数寻优 ----- */
+      if (req.method === "POST" && p === "/optimize") {
+        const body = await readBody(req);
+        const kind = String(body.strategy && body.strategy.kind ? body.strategy.kind : "ma_cross");
+        if (!getStrategyDef(kind)) return fail(res, 400, "未知策略：" + kind);
+        let symbols = (Array.isArray(body.symbols) ? body.symbols : []).map((s) => normalizeSecid(s));
+        if (!symbols.length) {
+          if (body.universe === "pool") {
+            symbols = listUniverse(db, POOL_NAME).map((r) => r.secid).slice(0, 40);
+          } else {
+            symbols = listUniverse(db, DEFAULT_WATCHLIST).map((r) => r.secid);
+          }
+        }
+        if (!symbols.length) return fail(res, 400, "没有可寻优的标的。");
+        if (!body.ranges || !Object.keys(body.ranges).length) return fail(res, 400, "请至少给一个参数范围。");
+        await withCalendar();
+        await ensureBarsMany(db, symbols, { years: 10 }).catch(() => {});
+        const job = startOptimization(db, {
+          symbols,
+          strategy: { kind, params: body.strategy.params || {} },
+          ranges: body.ranges,
+          from: String(body.from || "").slice(0, 10),
+          to: String(body.to || "").slice(0, 10),
+          initialCash: Number(body.initialCash) || 100000,
+          objective: String(body.objective || "sharpe"),
+          splitRatio: Number(body.splitRatio) || 0.7,
+          maxCombos: Number(body.maxCombos) || 60,
+          risk: body.risk || null,
+          benchSecid: body.benchSecid ? normalizeSecid(body.benchSecid) : "1.000300",
+        });
+        return send(res, 200, { ok: true, job: job.id, objectives: OBJECTIVES });
+      }
+
+      /* ----- 因子有效性检验 ----- */
+      if (req.method === "POST" && p === "/factor/evaluate") {
+        const body = await readBody(req);
+        await ensurePoolQuiet(db);
+        let secids = Array.isArray(body.secids) && body.secids.length
+          ? body.secids.map((s) => normalizeSecid(s))
+          : defaultSecids(db);
+        if (!secids.length) return fail(res, 400, "选股池为空，无法检验。");
+        if (secids.length > 200) secids = secids.slice(0, 200);
+        const horizons = (Array.isArray(body.horizons) ? body.horizons : [5, 10, 20])
+          .map((h) => Number(h)).filter((h) => Number.isFinite(h) && h > 0 && h <= 60);
+        await ensureBarsMany(db, secids, { years: 3 }).catch(() => {});
+        const result = evaluateFactorFromDb(db, {
+          secids,
+          factor: body.factor || { type: "momentum", window: 60 },
+          horizons: horizons.length ? horizons : [5, 10, 20],
+          quantiles: Math.min(10, Math.max(3, Number(body.quantiles) || 5)),
+          from: String(body.from || "").slice(0, 10),
+          to: String(body.to || "").slice(0, 10),
+        });
+        return send(res, 200, { ok: true, ...result });
+      }
+
       /* ----- 风控规则说明 ----- */
       if (req.method === "GET" && p === "/risk-rules") {
         return send(res, 200, { ok: true, rules: riskRules(), defaults: DEFAULT_RISK });
@@ -622,7 +716,8 @@ export function createQuantApi({ db, dataRoot }) {
 /**
  * 启动时初始化：日历、股票列表、默认自选池。全部后台执行，失败只记日志。
  */
-export async function initQuant({ db, log = console.log }) {
+export async function initQuant({ db, dataRoot, log = console.log }) {
+  const root = dataRoot || globalThis.__DEEPSEEK_SEA_DATA_ROOT__ || process.env.DEEPSEEK_WEB_DATA || process.cwd();
   try {
     await ensureCalendar(db);
   } catch (err) {
@@ -636,5 +731,11 @@ export async function initQuant({ db, log = console.log }) {
     }
   } catch (err) {
     log("[quant] 股票列表同步失败：" + err.message);
+  }
+  // 收盘后自动生成因子信号（只在交易日 15:05 之后触发一次）
+  try {
+    startSignalScheduler(db, { reportsDir: path.join(root, "agent-workspace", "reports"), log });
+  } catch (err) {
+    log("[quant] 信号调度器启动失败：" + err.message);
   }
 }
