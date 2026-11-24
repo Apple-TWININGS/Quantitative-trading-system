@@ -455,8 +455,16 @@ export function createQuantApi({ db, dataRoot }) {
         const sort = String(q.get("sort") || "f3");
         const order = String(q.get("order") || "1");
         const size = Math.min(50, Number(q.get("size")) || 20);
-        const res2 = await fetchList({ page: 1, size, sort, order: Number(order) });
-        return send(res, 200, { ok: true, total: res2.total, items: res2.items });
+        try {
+          const res2 = await fetchList({ page: 1, size, sort, order: Number(order) });
+          return send(res, 200, { ok: true, total: res2.total, items: res2.items });
+        } catch (err) {
+          // 东财的列表接口容易被限流，这里降级而不是让整页报错
+          return send(res, 200, {
+            ok: true, items: [], total: 0, degraded: true,
+            message: "全市场列表接口暂时不可用（数据源限流），稍后重试。",
+          });
+        }
       }
 
       /* ----- 模拟盘 ----- */

@@ -1425,8 +1425,9 @@
         var row = 0;
         var legendRight = width - 12;
         entries.forEach(function (entry) {
+          ctx.font = "10px " + FONT_FAMILY;
           var hidden = !!chart.hidden[entry.index];
-          var latestText = entry.latest === null ? "—" : yFormat(entry.latest);
+          var latestText = entry.latest === null ? "—" : asText(yFormat(entry.latest));
           var labelWidth = ctx.measureText(entry.label).width;
           var valueWidth = ctx.measureText(latestText).width;
           var itemWidth = 12 + labelWidth + 8 + valueWidth + 18;
@@ -1488,6 +1489,30 @@
       var visibleEntries = entries.filter(function (entry) {
         return !chart.hidden[entry.index];
       });
+      if (visibleEntries.length === 0) {
+        ctx.font = "10px " + FONT_FAMILY;
+        ctx.fillStyle = palette.textDim;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("暂无显示序列", width / 2, height / 2);
+        ctx.restore();
+        chart.layout = {
+          width: width,
+          height: height,
+          left: left,
+          plotRight: plotRight,
+          plotTop: plotTop,
+          plotBottom: plotBottom,
+          xKeys: xKeys,
+          entries: entries,
+          legendHits: legendHits,
+          xPositions: [],
+          yForValue: function () {
+            return 0;
+          }
+        };
+        return;
+      }
       var minValue = Infinity;
       var maxValue = -Infinity;
       visibleEntries.forEach(function (entry) {
@@ -1509,22 +1534,9 @@
         ctx.fillStyle = palette.textDim;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.fillText("暂无显示序列", width / 2, height / 2);
+        ctx.fillText("暂无数据", width / 2, height / 2);
         ctx.restore();
-        chart.layout = {
-          legendHits: legendHits,
-          xKeys: xKeys,
-          entries: entries,
-          left: left,
-          width: width,
-          height: height,
-          plotTop: plotTop,
-          plotBottom: plotBottom,
-          xPositions: [],
-          yForValue: function () {
-            return 0;
-          }
-        };
+        chart.layout = null;
         return;
       }
       var span = maxValue - minValue;
@@ -1600,7 +1612,7 @@
         ctx.stroke();
         ctx.restore();
         ctx.font = "9px " + FONT_FAMILY;
-        ctx.fillStyle = palette.textDim;
+        ctx.fillStyle = palette.text;
         var baselineText = "基准 " + asText(yFormat(baseline));
         var baselineTextY = baselineY - 9;
         if (baselineTextY < plot.top + 8) {
@@ -1680,6 +1692,7 @@
         width: width,
         height: height,
         left: left,
+        plotRight: plotRight,
         plotTop: plot.top,
         plotBottom: plot.bottom,
         xKeys: xKeys,
@@ -1708,7 +1721,7 @@
         chart._cursor = "pointer";
         return;
       }
-      if (x < layout.left || x > chart.width - (chart.width < 480 ? 48 : 60) ||
+      if (x < layout.left || x > layout.plotRight ||
           y < layout.plotTop || y > layout.plotBottom || !layout.xPositions.length) {
         chart.hover = null;
         chart._cursor = "default";
@@ -2107,7 +2120,8 @@
       // 顶部色阶图例
       if (width > 430) {
         var legendWidth = Math.min(94, gridWidth * 0.2);
-        var legendX = width - right - legendWidth;
+        // 右侧预留 36px 给 +8.0% 标签，避免被画布裁切
+        var legendX = width - right - legendWidth - 36;
         var gradient = ctx.createLinearGradient(legendX, 0, legendX + legendWidth, 0);
         gradient.addColorStop(0, palette.heatNeg);
         gradient.addColorStop(0.5, palette.heatZero);
@@ -2136,7 +2150,7 @@
         for (var month = 1; month <= 12; month += 1) {
           var key = year + "-" + (month < 10 ? "0" + month : String(month));
           var record = records[key] || null;
-          var x = left + month - 1 >= 0 ? left + (month - 1) * cellWidth + gapX / 2 : left;
+          var x = left + (month - 1) * cellWidth + gapX / 2;
           var y = top + row * cellHeight + gapY / 2;
           var cellW = cellWidth - gapX;
           var cellH = cellHeight - gapY;

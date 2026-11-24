@@ -314,6 +314,7 @@
   async function loadMovers() {
     var res = await api("/market/movers?size=12&sort=f3&order=1");
     state.movers = res.items || [];
+    state.moversNote = res.degraded ? (res.message || "涨幅榜暂不可用") : "";
   }
 
   async function loadBacktests() {
@@ -437,8 +438,8 @@
             '<th>代码</th><th>名称</th><th class="q-num">现价</th><th class="q-num">涨跌幅</th><th class="q-num">成交额</th>' +
           '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
         '</section>' +
-        '<section class="q-panel q-chart-panel">' +
-          '<header class="q-panel-head"><h2 id="qChartTitle">' + esc(chartTitle()) + '</h2>' +
+          '<section class="q-panel q-chart-panel">' +
+          '<header class="q-panel-head"><h2 id="qChartTitle">' + chartTitle() + '</h2>' +
             '<div class="q-panel-tools">' +
               '<div class="q-seg" id="qPeriodSeg">' +
                 '<button type="button" data-period="1d" class="' + (state.klinePeriod === "1d" ? "is-active" : "") + '">日线</button>' +
@@ -458,7 +459,8 @@
         '</header>' +
         '<div class="q-table-wrap"><table class="q-table"><thead><tr>' +
           '<th>代码</th><th>名称</th><th class="q-num">现价</th><th class="q-num">涨跌幅</th><th class="q-num">成交额</th>' +
-        '</tr></thead><tbody>' + (moverRows || '<tr><td colspan="5" class="q-empty-cell">加载中…</td></tr>') + '</tbody></table></div>' +
+        '</tr></thead><tbody>' + (moverRows || '<tr><td colspan="5" class="q-empty-cell">' +
+          esc(state.moversNote || "加载中…") + '</td></tr>') + '</tbody></table></div>' +
       '</section>';
   }
 
@@ -571,7 +573,10 @@
       loadKline(state.selected).then(render).catch(function (err) { toast(err.message, "error"); });
     }
     if (!state.movers.length) {
-      loadMovers().then(render).catch(function () {});
+      loadMovers().then(render).catch(function (err) {
+        state.moversNote = "涨幅榜加载失败：" + err.message;
+        render();
+      });
     }
   }
 
@@ -625,6 +630,13 @@
     var d = new Date();
     d.setFullYear(d.getFullYear() - 3);
     return d.toISOString().slice(0, 10);
+  }
+
+  function benchOptions(selected) {
+    var list = [["1.000300", "沪深300"], ["1.000001", "上证指数"], ["1.000905", "中证500"]];
+    return list.map(function (b) {
+      return '<option value="' + b[0] + '"' + (b[0] === selected ? " selected" : "") + '>' + b[1] + '</option>';
+    }).join("");
   }
 
   function backtestHtml() {
@@ -699,21 +711,21 @@
             '<div class="q-params" id="qBtParams">' + paramFields(state.strategyKind, state.strategyParams) + '</div>' +
             '<div class="q-field"><span>标的</span><div class="q-checks" id="qBtSymbols">' + symbolChecklist() + '</div></div>' +
             '<div class="q-form-row">' +
-              '<label class="q-field"><span>开始</span><input class="q-input" type="date" id="qBtFrom" value="' + defaultFrom() + '"></label>' +
-              '<label class="q-field"><span>结束</span><input class="q-input" type="date" id="qBtTo" value=""></label>' +
+              '<label class="q-field"><span>开始</span><input class="q-input" type="date" id="qBtFrom" value="' + esc(state.btFrom || defaultFrom()) + '"></label>' +
+              '<label class="q-field"><span>结束</span><input class="q-input" type="date" id="qBtTo" value="' + esc(state.btTo || "") + '"></label>' +
             '</div>' +
             '<div class="q-form-row">' +
-              '<label class="q-field"><span>初始资金</span><input class="q-input" type="number" id="qBtCash" value="100000" step="10000"></label>' +
-              '<label class="q-field"><span>最大持仓数</span><input class="q-input" type="number" id="qBtMaxPos" value="0" min="0"></label>' +
+              '<label class="q-field"><span>初始资金</span><input class="q-input" type="number" id="qBtCash" value="' + esc(state.btCash || 100000) + '" step="10000"></label>' +
+              '<label class="q-field"><span>最大持仓数</span><input class="q-input" type="number" id="qBtMaxPos" value="' + esc(state.btMaxPos || 0) + '" min="0"></label>' +
             '</div>' +
             '<div class="q-form-row">' +
-              '<label class="q-field"><span>止损（0=关）</span><input class="q-input" type="number" id="qBtStop" value="0" min="0" max="0.5" step="0.01"></label>' +
-              '<label class="q-field"><span>滑点（0.0005=5bp）</span><input class="q-input" type="number" id="qBtSlip" value="0.0005" min="0" step="0.0001"></label>' +
+              '<label class="q-field"><span>止损（0=关）</span><input class="q-input" type="number" id="qBtStop" value="' + esc(state.btStop || 0) + '" min="0" max="0.5" step="0.01"></label>' +
+              '<label class="q-field"><span>滑点（0.0005=5bp）</span><input class="q-input" type="number" id="qBtSlip" value="' + esc(state.btSlip === undefined ? 0.0005 : state.btSlip) + '" min="0" step="0.0001"></label>' +
             '</div>' +
             '<div class="q-form-row">' +
-              '<label class="q-field"><span>调仓阈值带</span><input class="q-input" type="number" id="qBtBand" value="0.15" min="0" max="1" step="0.05"></label>' +
+              '<label class="q-field"><span>调仓阈值带</span><input class="q-input" type="number" id="qBtBand" value="' + esc(state.btBand === undefined ? 0.15 : state.btBand) + '" min="0" max="1" step="0.05"></label>' +
               '<label class="q-field"><span>基准</span><select class="q-input" id="qBtBench">' +
-                '<option value="1.000300">沪深300</option><option value="1.000001">上证指数</option><option value="1.000905">中证500</option>' +
+                benchOptions(state.btBench) +
               '</select></label>' +
             '</div>' +
             '<button class="q-btn q-btn-primary q-btn-block" id="qBtRun" type="button"' + (state.busy ? " disabled" : "") + '>' +
@@ -740,6 +752,28 @@
     return names.slice(0, 4).join("、") + (names.length > 4 ? " 等 " + names.length + " 只" : "");
   }
 
+  /** 把历史回测的结果同步回表单，避免"结果是一套参数、表单是另一套"的割裂感 */
+  function syncFormFromBacktest(bt) {
+    if (!bt || !bt.config || !bt.config.strategy) return;
+    var cfg = bt.config;
+    var kind = cfg.strategy.kind;
+    if (findMeta(kind)) {
+      state.strategyKind = kind;
+      state.strategyParams = Object.assign({}, cfg.strategy.params || {});
+    }
+    if (Array.isArray(cfg.symbols) && cfg.symbols.length) {
+      state.backtestSymbols = cfg.symbols.slice();
+    }
+    if (cfg.from) state.btFrom = cfg.from;
+    if (cfg.to) state.btTo = cfg.to;
+    if (cfg.initialCash) state.btCash = cfg.initialCash;
+    if (cfg.maxPositions !== undefined) state.btMaxPos = cfg.maxPositions;
+    if (cfg.stopLossPct !== undefined) state.btStop = cfg.stopLossPct;
+    if (cfg.slippage !== undefined) state.btSlip = cfg.slippage;
+    if (cfg.rebalanceBand !== undefined) state.btBand = cfg.rebalanceBand;
+    if (cfg.benchSecid) state.btBench = cfg.benchSecid;
+  }
+
   function bindBacktest() {
     var sel = $("#qBtStrategy");
     if (sel) {
@@ -762,12 +796,28 @@
             metrics: b.metrics || {}, equity: b.equity || [], trades: b.trades || [],
             warnings: [], config: b.config || {}, strategy: b.strategy || { kind: b.strategy.kind },
           });
+          syncFormFromBacktest(state.backtest);
           render();
         } catch (err) { toast(err.message, "error"); }
       });
     });
     if (!state.backtests.length) {
       loadBacktests().then(function () { render(); }).catch(function () {});
+    }
+    // 进入回测页时自动载入最近一次结果，避免空白页
+    if (!state.backtest && state.backtests.length && !state.busy && !state.backtestLoading) {
+      var latest = state.backtests[0];
+      state.backtestLoading = true;
+      api("/backtests/" + latest.id).then(function (res) {
+        var b = res.backtest;
+        state.backtest = Object.assign({}, b, {
+          metrics: b.metrics || {}, equity: b.equity || [], trades: b.trades || [],
+          warnings: [], config: b.config || {}, strategy: b.strategy || {},
+        });
+        syncFormFromBacktest(state.backtest);
+        state.backtestLoading = false;
+        render();
+      }).catch(function () { state.backtestLoading = false; });
     }
     if (state.backtest) renderBacktestCharts();
   }
@@ -789,9 +839,14 @@
     var ddCanvas = $("#qDrawdown");
     if (ddCanvas) {
       try {
-        state.charts.push(window.QuantCharts.drawdown(ddCanvas, {
-          points: eq.map(function (r) { return { date: r.date, dd: r.dd || 0 }; }),
-        }));
+        // 回撤在前端现算：从数据库回读的历史回测没有 dd 字段，不能指望服务端带回来
+        var peak = 0;
+        var ddPoints = eq.map(function (r) {
+          if (r.equity > peak) peak = r.equity;
+          var v = peak > 0 ? r.equity / peak - 1 : 0;
+          return { date: r.date, value: v };
+        });
+        state.charts.push(window.QuantCharts.drawdown(ddCanvas, { points: ddPoints }));
       } catch (err) { /* ignore */ }
     }
     var mCanvas = $("#qMonthly");
@@ -823,6 +878,16 @@
     setBusy(true);
     var btn = $("#qBtRun");
     if (btn) { btn.disabled = true; btn.textContent = "回测中…"; }
+    // 记住本次表单，重新渲染时不会跳回默认值
+    state.btFrom = body.from || "";
+    state.btTo = body.to || "";
+    state.btCash = body.initialCash;
+    state.btMaxPos = body.maxPositions;
+    state.btStop = body.stopLossPct;
+    state.btSlip = body.slippage;
+    state.btBand = body.rebalanceBand;
+    state.btBench = body.benchSecid;
+    state.backtestSymbols = body.symbols.slice();
     try {
       var res = await api("/backtest", { method: "POST", body: JSON.stringify(body) });
       state.backtest = res.result;
@@ -855,15 +920,17 @@
     return '' +
       '<section class="q-panel">' +
         '<header class="q-panel-head"><h2>新建模拟盘</h2></header>' +
-        '<div class="q-form q-form-inline">' +
-          '<label class="q-field"><span>名称</span><input class="q-input" id="qAcctName" placeholder="例如：均线测试"></label>' +
-          '<label class="q-field"><span>策略</span><select class="q-input" id="qAcctStrategy">' + strategyOptions(state.strategyKind) + '</select></label>' +
+        '<div class="q-form">' +
+          '<div class="q-form-row q-form-row-3">' +
+            '<label class="q-field"><span>名称</span><input class="q-input" id="qAcctName" placeholder="例如：均线测试"></label>' +
+            '<label class="q-field"><span>策略</span><select class="q-input" id="qAcctStrategy">' + strategyOptions(state.strategyKind) + '</select></label>' +
+            '<label class="q-field"><span>初始资金</span><input class="q-input" type="number" id="qAcctCash" value="100000" step="10000"></label>' +
+          '</div>' +
           '<div class="q-params" id="qAcctParams">' + paramFields(state.strategyKind, state.strategyParams) + '</div>' +
-          '<label class="q-field"><span>初始资金</span><input class="q-input" type="number" id="qAcctCash" value="100000" step="10000"></label>' +
-          '<div class="q-field"><span>标的</span><div class="q-checks q-checks-inline" id="qAcctSymbols">' + symbolChecklist() + '</div></div>' +
+          '<div class="q-field"><span>标的（可多选，最多 20 只）</span><div class="q-checks" id="qAcctSymbols">' + symbolChecklist() + '</div></div>' +
           '<button class="q-btn q-btn-primary" id="qAcctCreate" type="button"><svg><use href="#i-plus-circle"/></svg>创建并回放</button>' +
         '</div>' +
-        '<p class="q-hint">创建后会自动用历史数据回放一段净值；之后在交易时段每 30 秒撮合一次。</p>' +
+        '<p class="q-hint">创建后会用历史数据回放一段净值；之后在交易时段每 30 秒撮合一次，非交易时段只刷新市值。</p>' +
       '</section>' +
       '<section class="q-panel">' +
         '<header class="q-panel-head"><h2>我的模拟盘</h2></header>' +
@@ -1139,7 +1206,17 @@
   function init() {
     var entry = $("#quantEntryBtn");
     if (entry) entry.addEventListener("click", function () { openQuant(); });
-    if (window.location.hash === "#quant") openQuant();
+    var view = hashView();
+    if (view) openQuant(view);
+  }
+
+  /** 支持 #quant 与 #quant/backtest 这类深链 */
+  function hashView() {
+    var h = String(window.location.hash || "");
+    if (h.indexOf("#quant") !== 0) return null;
+    var parts = h.split("/");
+    var v = parts[1] || "market";
+    return TITLES[v] ? v : "market";
   }
 
   if (document.readyState === "loading") {

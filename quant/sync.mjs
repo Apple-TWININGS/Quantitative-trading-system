@@ -61,16 +61,37 @@ function finishJob(job, status, extra = {}) {
 /* ---------------- 股票列表 ---------------- */
 
 /**
- * 同步全市场 A 股列表（约 5500 只，约 56 页）。
- * 只存代码/名称/板块，不拉行情，几十秒内完成。
+ * 同步全市场 A 股列表（约 5500 只，56 页）。
+ * 东财对连续翻页比较敏感，这里逐页节流 + 重试 + 部分成功也落库。
  */
 export function startSymbolSync(db, { scope = "a", pageSize = 100, maxPages = 80 } = {}) {
   const job = newJob("symbols", maxPages);
   (async () => {
     const rows = [];
+    let total = 0;
+    let stoppedAt = 0;
     try {
       for (let page = 1; page <= maxPages; page += 1) {
-        const res = await fetchList({ page, size: pageSize, scope, sort: "f3", order: 1 });
+        if (total) job.total = Math.max(1, Math.ceil(total / pageSize));
+        let res = null;
+        let lastErr = null;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            res = await fetchList({ page, size: pageSize, scope, sort: "f3", order: 1 });
+            lastErr = null;
+            break;
+          } catch (err) {
+            lastErr = err;
+            job.current = "第 " + page + " 页失败，重试中（" + (attempt + 1) + "/3）";
+            await sleep(800 * (attempt + 1));
+          }
+        }
+        if (!res) {
+          stoppedAt = page;
+          if (job.errors.length < 20) job.errors.push("第 " + page + " 页：" + (lastErr ? lastErr.message : "未知错误"));
+          break;
+        }
+        total = res.total || total;
         if (!res.items.length) break;
         rows.push(...res.items.map((it) => ({
           secid: it.secid,
@@ -82,17 +103,25 @@ export function startSymbolSync(db, { scope = "a", pageSize = 100, maxPages = 80
         })));
         job.done = page;
         job.current = "第 " + page + " 页，累计 " + rows.length + " 只";
-        job.total = Math.max(1, Math.ceil(res.total / pageSize));
-        if (page * pageSize >= res.total) break;
+        if (page * pageSize >= total) break;
+        await sleep(150);
       }
       const n = upsertSymbols(db, rows);
       setMeta(db, "symbols_synced_at", nowIso());
-      finishJob(job, "done", { message: "已同步 " + n + " 只标的", result: { count: n } });
+      const partial = stoppedAt > 0;
+      finishJob(job, partial && n === 0 ? "failed" : "done", {
+        message: (partial ? "部分完成：" : "已同步 ") + n + " 只标的" + (stoppedAt ? "（第 " + stoppedAt + " 页后停止，可重试补齐）" : ""),
+        result: { count: n, total, partial },
+      });
     } catch (err) {
       finishJob(job, "failed", { message: err.message });
     }
   })();
   return job;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** 首次启动时确保股票列表存在（后台跑，不阻塞启动） */

@@ -34,3 +34,6 @@ logs/
 quant.db*
 quant.db-wal
 quant.db-shm
+
+# 本地验收截图（不入库）
+tests/visual/qa-*.png

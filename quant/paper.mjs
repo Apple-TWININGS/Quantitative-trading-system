@@ -139,6 +139,7 @@ export function accountDetail(db, id) {
   ).all(id);
   const mv = positions.reduce((a, p) => a + p.marketValue, 0);
   const equity = account.cash + mv;
+  const initialCash = Number(account.initialCash) || Number(account.initial_cash) || 0;
   return {
     ...account,
     positions,
@@ -148,7 +149,7 @@ export function accountDetail(db, id) {
     events,
     equity,
     mv,
-    totalReturn: equity / account.initial_cash - 1,
+    totalReturn: initialCash > 0 ? equity / initialCash - 1 : 0,
     latestNav,
     clock: marketClock(),
   };
@@ -416,7 +417,10 @@ export async function tickAccount(db, id, { now = new Date(), fees = DEFAULT_FEE
   if (account.status !== "running") return { skipped: true, reason: "账户未运行" };
   const clock = marketClock(now);
   const tradeDate = todayStr(now);
-  // 非交易日 / 非交易时段：只更新市值，不产生委托
+  // 距开盘还远（周末/盘前/收盘后）时直接跳过，避免空转时反复请求行情接口
+  if (!clock.weekday || clock.phase === "weekend" || clock.phase === "pre" || clock.phase === "closed") {
+    return { skipped: true, reason: "非交易时段", clock };
+  }
   const secids = [...new Set([...account.config.symbols, ...listPositions(db, id).map((p) => p.secid)])];
   const quotes = await fetchSnapshot(secids, { ttl: 5000 });
   if (!quotes.length) return { skipped: true, reason: "没有取到行情" };
@@ -479,7 +483,7 @@ export async function replayAccount(db, id, { from = "", to = "", fees = DEFAULT
     to: end,
     symbols: account.config.symbols,
     strategy: account.strategy,
-    initialCash: account.initial_cash,
+    initialCash: account.initialCash,
     benchSecid: account.config.benchSecid,
     slippage: account.config.slippage,
     minTradeAmount: account.config.minTradeAmount,
@@ -500,6 +504,15 @@ export async function replayAccount(db, id, { from = "", to = "", fees = DEFAULT
     for (const t of result.trades) {
       trStmt.run(id, t.date + "T15:00:00", t.date, t.secid, t.side, t.qty, t.price, t.amount,
         t.fee || 0, t.tax || 0, t.pnl === null || t.pnl === undefined ? null : t.pnl);
+    }
+    // 回放同样要留委托流水，否则前端“委托记录”是空的，用户会以为没交易过
+    const odStmt = db.prepare(
+      "INSERT INTO paper_orders (account_id, ts, trade_date, secid, side, qty, status, reason, price, fill_price, fill_ts, fee) " +
+      "VALUES (?, ?, ?, ?, ?, ?, 'filled', ?, NULL, ?, ?, ?)"
+    );
+    for (const t of result.trades) {
+      odStmt.run(id, t.date + "T15:00:00", t.date, t.secid, t.side, t.qty,
+        t.reason || "回放成交", t.price, t.date + "T15:00:00", (t.fee || 0) + (t.tax || 0));
     }
     const navStmt = db.prepare(
       "INSERT INTO paper_nav (account_id, ts, trade_date, nav, cash, mv, benchmark) VALUES (?, ?, ?, ?, ?, ?, ?)"

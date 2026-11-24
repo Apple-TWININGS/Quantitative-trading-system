@@ -177,10 +177,11 @@ body.quant-mode .app-shell { display: block; }
   box-shadow: var(--shadow-sm);
   padding: 16px 18px;
 }
-.q-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
-.q-panel-head h2 { margin: 0; font-size: 14px; font-weight: 620; letter-spacing: .01em; }
+.q-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+.q-panel-head h2 { margin: 0; font-size: 14px; font-weight: 620; letter-spacing: .01em; min-width: 0; }
 .q-panel-head h2 .q-chart-code { font-size: 11px; color: var(--muted); font-weight: 500; margin-left: 4px; }
-.q-panel-tools { display: flex; align-items: center; gap: 8px; }
+.q-panel-tools { display: flex; align-items: center; gap: 8px; flex: none; flex-wrap: nowrap; white-space: nowrap; }
+.q-panel-tools .q-btn, .q-panel-tools .q-seg { flex: none; white-space: nowrap; }
 .q-muted { color: var(--muted); }
 .q-up { color: var(--q-up) !important; }
 .q-down { color: var(--q-down) !important; }
@@ -308,12 +309,13 @@ body.quant-mode .app-shell { display: block; }
 .q-bt-grid { display: grid; grid-template-columns: minmax(320px, 380px) 1fr; gap: 16px; align-items: start; }
 .q-form { display: flex; flex-direction: column; gap: 10px; }
 .q-form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.q-form-row-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .q-form-inline { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; align-items: end; }
 .q-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .q-field > span { font-size: 11px; color: var(--muted); }
 .q-params { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .q-hint { margin: 2px 0 0; font-size: 11px; color: var(--muted); line-height: 1.5; }
-.q-checks { display: flex; flex-wrap: wrap; gap: 6px; max-height: 150px; overflow: auto; padding: 2px; }
+.q-checks { display: flex; flex-wrap: wrap; gap: 6px; max-height: 210px; overflow: auto; padding: 2px; }
 .q-checks-inline { max-height: 96px; }
 .q-check {
   display: inline-flex; align-items: center; gap: 6px;
